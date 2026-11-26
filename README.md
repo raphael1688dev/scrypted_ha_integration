@@ -13,23 +13,28 @@ Requires Home Assistant 2026.11 or newer.
 
 ## Installation
 
+<!-- ha-marketplace:exclude-start -->
 Install it from this repository. The Scrypted documentation's Home Assistant
-page installs the original integration instead, so use the steps below for
+page installs the original integration instead, so use these steps for
 installing and that page only for the Scrypted side (NVR cards, the token).
 
-1. **Marketplace** > **Add from a GitHub link** >
-   `https://github.com/raphael1688dev/scrypted_ha_integration`, type
-   **Integration**, then download it.
-2. Restart Home Assistant.
-3. **Settings** > **Devices & services** > **Add integration** >
+In the **Marketplace**, choose **Add from a GitHub link**, enter
+`https://github.com/raphael1688dev/scrypted_ha_integration` with type
+**Integration**, then download it.
+<!-- ha-marketplace:exclude-end -->
+
+Once it is downloaded:
+
+1. Restart Home Assistant.
+2. **Settings** > **Devices & services** > **Add integration** >
    **Scrypted HA(Mod)**, and enter the Scrypted host, username and password
    (see [Setup and settings](#setup-and-settings)).
 
 ### Switching from koush/ha_scrypted
 
 Both integrations use the domain `scrypted`, so only one can be installed.
-Remove the koush/ha_scrypted repository from the Marketplace, add this one
-as above and restart Home Assistant. Keep the existing Scrypted entry: it
+Remove the koush/ha_scrypted repository from the Marketplace, download this
+one and restart Home Assistant. Keep the existing Scrypted entry: it
 carries over with its entities and dashboards, and the update moves its
 settings to the current layout on the first start.
 
