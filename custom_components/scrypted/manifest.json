@@ -8,6 +8,9 @@
     "@raphael1688"
   ],
   "config_flow": true,
+  "connectivity": [
+    "network"
+  ],
   "dependencies": [
     "http",
     "frontend",
