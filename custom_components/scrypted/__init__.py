@@ -313,7 +313,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
             configuration_url=get_base_url(config_entry.data[CONF_HOST]),
         )
         hub_device_id = hub_device.id
-        _async_prune_hidden_devices(hass, config_entry, client)
+        _async_prune_devices(hass, config_entry, client)
 
     # Published only once setup can no longer fail: the proxy view and the
     # token sensor resolve entries through this mapping, and a failed setup
@@ -363,17 +363,18 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
 
 
 @callback
-def _async_prune_hidden_devices(
+def _async_prune_devices(
     hass: HomeAssistant, config_entry: ConfigEntry, client: ScryptedClient
 ) -> None:
-    """Remove devices scrypted still reports but the options now hide.
+    """Remove devices that would no longer produce entities.
 
-    Narrowing the device types or excluding a plugin would otherwise leave the
-    entities already created for those devices behind as unavailable until
-    deleted by hand. Runs only after a successful connect, so a dropped
-    connection never removes anything. Devices scrypted no longer reports are
-    left alone; removing those stays a manual choice in the UI (see
-    async_remove_config_entry_device).
+    That covers devices deleted in scrypted and devices the options now hide
+    (an unselected type or an excluded plugin); either would otherwise linger
+    as unavailable until deleted by hand. Scrypted keeps devices in its
+    database while their plugin restarts or the camera is offline, so one
+    missing from a fresh system state was deleted, and a recreated device gets
+    a new id anyway. Runs only after a successful connect, which loads the
+    whole system state, so a dropped connection never removes anything.
     """
     assert client.sdk is not None  # only called right after a connect
     device_registry = dr.async_get(hass)
@@ -384,11 +385,7 @@ def _async_prune_hidden_devices(
         for domain, identifier in device_entry.identifiers:
             if domain != DOMAIN or not identifier.startswith(prefix):
                 continue
-            device_id = identifier.removeprefix(prefix)
-            if (
-                client.sdk.systemManager.getDeviceById(device_id) is not None
-                and exposed_device(client, device_id) is None
-            ):
+            if exposed_device(client, identifier.removeprefix(prefix)) is None:
                 device_registry.async_remove_device(device_entry.id)
             break
 

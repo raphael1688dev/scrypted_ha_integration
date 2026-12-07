@@ -872,8 +872,8 @@ async def test_reload_prunes_devices_the_options_now_hide(hass, fake_sdk):
     )
 
 
-async def test_reload_keeps_devices_scrypted_no_longer_reports(hass, fake_sdk):
-    """A device scrypted forgot is left for manual removal, not pruned."""
+async def test_reload_prunes_devices_scrypted_no_longer_reports(hass, fake_sdk):
+    """A device deleted in scrypted is removed on the next reload."""
     entry = await setup_entry(hass)
     device_registry = dr.async_get(hass)
     ghost = device_registry.async_get_or_create(
@@ -888,6 +888,34 @@ async def test_reload_keeps_devices_scrypted_no_longer_reports(hass, fake_sdk):
     await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
 
+    assert device_registry.async_get(ghost.id) is None
+    # still-exposed devices and the hub survive
+    assert device_registry.async_get_device_by_identifier(
+        (DOMAIN, f"{entry.entry_id}_cam1"), entry.entry_id
+    )
+    assert device_registry.async_get_device_by_identifier(
+        (DOMAIN, entry.entry_id), entry.entry_id
+    )
+
+
+async def test_failed_reconnect_on_reload_prunes_nothing(hass, fake_sdk):
+    """Without a fresh system state, no device is removed."""
+    entry = await setup_entry(hass)
+    device_registry = dr.async_get(hass)
+    ghost = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{entry.entry_id}_ghost")},
+    )
+
+    with patch.object(
+        scrypted.ScryptedClient,
+        "async_connect",
+        side_effect=ScryptedConnectionError("down"),
+    ):
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_RETRY
     assert device_registry.async_get(ghost.id) is not None
 
 

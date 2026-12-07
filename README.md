@@ -61,11 +61,11 @@ type. For example, select **Sensor** but exclude the Ring plugin if Home
 Assistant's Ring integration already covers those sensors. Excluding the
 object detection plugin also hides its smart sensors.
 
-Narrowing the options (unselecting a device type or excluding a plugin)
-removes the devices they now hide, along with their entities, when the
-integration reloads. Devices that Scrypted itself no longer reports are kept,
-since they may only be missing briefly; delete those from the device page once
-you're sure they're gone.
+When the integration reloads, it removes the devices that no longer produce
+entities, along with those entities: devices deleted in Scrypted and devices
+the options now hide (an unselected device type or an excluded plugin). A
+device whose plugin is restarting or whose camera is offline stays, since
+Scrypted still reports it. Nothing is removed while Scrypted is unreachable.
 
 - **Camera** — snapshots for `VideoCamera` devices. For live video use the
   bundled camera card (below) or the Scrypted NVR cards.
