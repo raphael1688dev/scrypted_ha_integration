@@ -14,7 +14,6 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_HOST,
-    CONF_NAME,
     LIGHT_LUX,
     PERCENTAGE,
     EntityCategory,
@@ -24,17 +23,15 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DEFAULT_NAME, DOMAIN
+from .const import DOMAIN
 from .entity import (
     ScryptedDeviceEntity,
     ScryptedEntityDescriptionMixin,
     async_setup_scrypted_platform,
     device_matches,
 )
-from .sdk import get_base_url
 
 TOKEN_KEY = "token"
 
@@ -165,10 +162,6 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Scrypted sensors from config entry."""
-    async_add_entities(
-        [ScryptedTokenSensor(config_entry, config_entry.runtime_data.token)]
-    )
-
     client = config_entry.runtime_data.client
 
     def _discover(device_id: str) -> list[ScryptedSensor]:
@@ -183,39 +176,12 @@ async def async_setup_entry(
     )
 
 
-class ScryptedTokenSensor(SensorEntity):
-    """The login token of the Scrypted account this entry uses.
-
-    Nothing reads this at runtime; it exists so the token can be copied into
-    Scrypted's notifier settings or a hand-written resource URL. Every Home
-    Assistant user can read it and the recorder keeps its history, which the
-    README spells out. Diagnostic keeps it off auto-generated dashboards.
-    """
-
-    _attr_has_entity_name = True
-    _attr_translation_key = TOKEN_KEY
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_should_poll = False
-
-    def __init__(self, config_entry: ConfigEntry, token: str) -> None:
-        """Initialize a ScryptedTokenSensor entity."""
-        host = config_entry.data[CONF_HOST]
-        # Not the host: reconfiguring the host must not leave a second sensor.
-        self._attr_unique_id = token_sensor_unique_id(config_entry)
-        self._attr_native_value = token
-        self._attr_extra_state_attributes = {CONF_HOST: host}
-        # The device representing the Scrypted server; __init__ registers the
-        # same identifier when device entities are enabled.
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, config_entry.entry_id)},
-            manufacturer="Scrypted",
-            name=config_entry.options.get(CONF_NAME, DEFAULT_NAME),
-            configuration_url=get_base_url(host),
-        )
-
-
 def token_sensor_unique_id(config_entry: ConfigEntry) -> str:
-    """Return the token sensor's unique ID."""
+    """Return the unique ID the retired token sensor had, one per entry.
+
+    The sensor published the Scrypted token as its state. It is gone: setup
+    removes its registry entry and recorded history by this ID.
+    """
     return f"{config_entry.entry_id}_{TOKEN_KEY}"
 
 

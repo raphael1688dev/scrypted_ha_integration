@@ -12,6 +12,14 @@ DEFAULT_ICON = "mdi:memory"
 LIT_CORE_FILENAME = "lit-core.min.js"
 ENTRYPOINT_JS_FILENAME = "entrypoint.js"
 ENTRYPOINT_HTML_FILENAME = "entrypoint.html"
+CARDS_JS_FILENAME = "nvr-cards.js"
+SESSION_JS_FILENAME = "session.js"
+
+# Browser sessions for the proxy (see http.ScryptedSessions).
+SESSION_URL = f"/api/{DOMAIN}_session"
+SESSION_COOKIE = f"{DOMAIN}_session"
+SESSION_COOKIE_PATH = f"/api/{DOMAIN}/"
+SESSION_TTL_SECONDS = 15 * 60
 
 CONF_ENABLE_ENTITIES = "enable_entities"
 

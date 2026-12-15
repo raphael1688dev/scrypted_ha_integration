@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -69,6 +70,13 @@ class FakeStorageResources(ResourceStorageCollection):
         self._items = [item for item in self._items if item[CONF_ID] != resource_id]
         self.deleted.append(resource_id)
 
+    async def async_update_item(self, resource_id, data):
+        for item in self._items:
+            if item[CONF_ID] == resource_id:
+                item.update(data)
+                return item
+        raise KeyError(resource_id)
+
 
 class FakeYAMLResources(ResourceYAMLCollection):
     """YAML-backed fake resources used in tests."""
@@ -79,15 +87,15 @@ class FakeYAMLResources(ResourceYAMLCollection):
 
 
 def test_get_card_resource_definitions():
-    """Test case for test_get_card_resource_definitions."""
-    resources = scrypted._get_card_resource_definitions("tok")
-    assert resources[0][1].endswith(".js")
-    assert resources[1][1].endswith(".css")
+    """One module per entry, keyed by entry ID: it loads the script and CSS."""
+    assert scrypted._get_card_resource_definitions("entry") == [
+        ("module", "/api/scrypted/entry/nvr-cards.js")
+    ]
 
 
 async def test_register_no_lovelace_data_is_noop(hass):
     """Test case for test_register_no_lovelace_data_is_noop."""
-    await scrypted._async_register_lovelace_resource(hass, "tok", "entry")
+    await scrypted._async_register_lovelace_resource(hass, "entry")
     assert scrypted._RESOURCE_TRACKER not in hass.data
 
 
@@ -95,27 +103,20 @@ async def test_register_storage_creates_resources(hass):
     """Test case for test_register_storage_creates_resources."""
     resources = FakeStorageResources()
     hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
-    await scrypted._async_register_lovelace_resource(hass, "tok", "entry")
+    await scrypted._async_register_lovelace_resource(hass, "entry")
     tracker = hass.data[scrypted._RESOURCE_TRACKER]
-    assert set(tracker["entry"]) == {
-        "/api/scrypted/tok/endpoint/@scrypted/nvr/assets/web-components.js",
-        "/api/scrypted/tok/endpoint/@scrypted/nvr/assets/web-components.css",
-    }
+    assert set(tracker["entry"]) == {"/api/scrypted/entry/nvr-cards.js"}
     assert resources.loaded
-    assert len(resources.created) == 2
+    assert len(resources.created) == 1
 
 
 async def test_register_storage_skips_existing(hass):
     """Test case for test_register_storage_skips_existing."""
-    base = "/api/scrypted/token/endpoint/@scrypted/nvr/assets/web-components"
     resources = FakeStorageResources(
-        [
-            {CONF_ID: 1, CONF_URL: f"{base}.js", "type": "module"},
-            {CONF_ID: 2, CONF_URL: f"{base}.css", "type": "css"},
-        ]
+        [{CONF_ID: 1, CONF_URL: "/api/scrypted/entry/nvr-cards.js", "type": "module"}]
     )
     hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
-    await scrypted._async_register_lovelace_resource(hass, "token", "entry")
+    await scrypted._async_register_lovelace_resource(hass, "entry")
     assert scrypted._RESOURCE_TRACKER not in hass.data
     assert not resources.created
 
@@ -123,9 +124,126 @@ async def test_register_storage_skips_existing(hass):
 async def test_register_yaml_warns(hass, caplog):
     """Test case for test_register_yaml_warns."""
     hass.data[LL_DOMAIN] = SimpleNamespace(resources=FakeYAMLResources())
-    await scrypted._async_register_lovelace_resource(hass, "tok", "entry")
+    await scrypted._async_register_lovelace_resource(hass, "entry")
     assert scrypted._RESOURCE_TRACKER not in hass.data
     assert "can't automatically be registered" in caplog.text
+
+
+LEGACY_BASE = "/api/scrypted/{}/endpoint/@scrypted/nvr/assets/web-components"
+
+
+def _legacy_resources(token: str, first_id: int = 1) -> list[dict]:
+    base = LEGACY_BASE.format(token)
+    return [
+        {CONF_ID: first_id, CONF_URL: f"{base}.js", "type": "module"},
+        {CONF_ID: first_id + 1, CONF_URL: f"{base}.css", "type": "css"},
+    ]
+
+
+def _token_entry(hass) -> MockConfigEntry:
+    entry = MockConfigEntry(domain=DOMAIN, title="Scrypted")
+    entry.add_to_hass(hass)
+    return entry
+
+
+async def test_migrate_legacy_resources_moves_the_script_and_drops_the_css(hass):
+    """The token URLs become the entry's single cards module."""
+    entry = _token_entry(hass)
+    resources = FakeStorageResources(
+        _legacy_resources("tok") + _legacy_resources("other", first_id=3)
+    )
+    hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
+
+    await scrypted._async_migrate_legacy_card_resources(hass, entry, "tok")
+
+    assert resources.loaded
+    assert resources.deleted == [2]
+    urls = [item[CONF_URL] for item in resources.async_items()]
+    # Another entry's copy is that entry's to move.
+    assert urls == [
+        f"/api/scrypted/{entry.entry_id}/nvr-cards.js",
+        f"{LEGACY_BASE.format('other')}.js",
+        f"{LEGACY_BASE.format('other')}.css",
+    ]
+    assert resources.async_items()[0]["res_type"] == "module"
+
+
+async def test_migrate_legacy_resources_next_to_the_new_module(hass):
+    """With the module already registered, the token URLs just go."""
+    entry = _token_entry(hass)
+    resources = FakeStorageResources(
+        [{CONF_ID: 9, CONF_URL: f"/api/scrypted/{entry.entry_id}/nvr-cards.js"}]
+        + _legacy_resources("tok")
+    )
+    hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
+
+    await scrypted._async_migrate_legacy_card_resources(hass, entry, "tok")
+
+    assert sorted(resources.deleted) == [1, 2]
+    assert [item[CONF_ID] for item in resources.async_items()] == [9]
+
+
+async def test_migrate_legacy_resources_in_yaml_warns_without_the_token(hass, caplog):
+    """YAML resources can't be edited: the log names the replacement, not the token."""
+    entry = _token_entry(hass)
+    hass.data[LL_DOMAIN] = SimpleNamespace(
+        resources=FakeYAMLResources(_legacy_resources("secret-token"))
+    )
+
+    await scrypted._async_migrate_legacy_card_resources(hass, entry, "secret-token")
+
+    assert f"/api/scrypted/{entry.entry_id}/nvr-cards.js" in caplog.text
+    assert "change that Scrypted user's password" in caplog.text
+    assert "secret-token" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "lovelace",
+    [
+        None,
+        SimpleNamespace(resources=None),
+        SimpleNamespace(resources=FakeStorageResources()),
+    ],
+)
+async def test_migrate_legacy_resources_without_any_is_a_noop(hass, caplog, lovelace):
+    """No Lovelace, no resources or no legacy copies: nothing to do or log."""
+    entry = _token_entry(hass)
+    if lovelace is not None:
+        hass.data[LL_DOMAIN] = lovelace
+
+    await scrypted._async_migrate_legacy_card_resources(hass, entry, "tok")
+
+    assert "Moved the Scrypted card resources" not in caplog.text
+
+
+async def test_setup_entry_migrates_legacy_resources(
+    hass,
+    caplog,
+    mock_sync_card,
+    mock_register_built_in_panel,
+    mock_forward_entry_setups,
+):
+    """Setup moves the entry's token URLs, whether it registers resources or not."""
+    resources = FakeStorageResources(_legacy_resources("token"))
+    hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
+    caplog.set_level(logging.INFO)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Scrypted",
+        data={CONF_HOST: EXAMPLE_HOST, CONF_USERNAME: "user"},
+        options={
+            CONF_AUTO_REGISTER_RESOURCES: False,
+            CONF_ENABLE_ENTITIES: False,
+        },
+    )
+    entry.add_to_hass(hass)
+
+    assert await scrypted.async_setup_entry(hass, entry)
+
+    assert [item[CONF_URL] for item in resources.async_items()] == [
+        f"/api/scrypted/{entry.entry_id}/nvr-cards.js"
+    ]
+    assert "Moved the Scrypted card resources for Scrypted" in caplog.text
 
 
 async def test_unregister_storage_removes_resources(hass):
@@ -192,14 +310,16 @@ async def test_unregister_yaml_resources_skip_deletion(hass):
 
 async def test_async_setup_without_domain_config(hass, mock_scrypted_view):
     """Test case for test_async_setup_without_domain_config."""
-    registered = {}
-    hass.http = SimpleNamespace(
-        register_view=lambda view: registered.setdefault("view", view)
-    )
+    registered = []
+    hass.http = SimpleNamespace(register_view=registered.append)
     with patch.object(scrypted, "async_register_card", AsyncMock()) as register_card:
         result = await scrypted.async_setup(hass, {})
     assert result is True
-    assert registered["view"] == "view"
+    # The session view and the proxy, which share one session store.
+    session_view, proxy_view = registered
+    assert isinstance(session_view, scrypted.ScryptedSessionView)
+    assert proxy_view == "view"
+    assert mock_scrypted_view.call_args.args[2] is session_view._sessions
     register_card.assert_awaited_once_with(hass)
 
 
@@ -233,7 +353,7 @@ async def test_async_setup_entry_registers_resources_and_panel(
     assert result is True
     mock_register_lovelace_resource.assert_awaited()
     mock_forward_entry_setups.assert_awaited()
-    assert hass.data[DOMAIN]["token"] == entry
+    assert hass.data[DOMAIN][entry.entry_id] == entry
     assert entry.options[CONF_SCRYPTED_NVR] is False
     assert CONF_SCRYPTED_NVR not in entry.data
     assert not mock_async_reload.called
@@ -570,19 +690,19 @@ async def test_async_unload_entry(
         },
     )
     entry.add_to_hass(hass)
-    hass.data.setdefault(DOMAIN, {})["token"] = entry
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = entry
     hass.data.setdefault(scrypted._RESOURCE_TRACKER, {})[entry.entry_id] = set()
     result = await scrypted.async_unload_entry(hass, entry)
     assert result is True
     mock_unregister_lovelace_resource.assert_awaited()
-    assert f"{DOMAIN}_token" in mock_remove_panel.removed_panels
+    assert f"{DOMAIN}_{entry.entry_id.lower()}" in mock_remove_panel.removed_panels
     assert DOMAIN not in hass.data
 
 
-async def test_panel_registered_with_token(
+async def test_panel_registered_with_entry_id(
     hass, mock_sync_card, mock_register_built_in_panel, mock_forward_entry_setups
 ):
-    """Test that panel is registered using token in the URL path."""
+    """The panel's address holds the entry ID: browser history keeps it."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={
@@ -603,14 +723,14 @@ async def test_panel_registered_with_token(
     assert result is True
     assert (
         mock_register_built_in_panel.captured_kwargs["frontend_url_path"]
-        == f"{DOMAIN}_token"
+        == f"{DOMAIN}_{entry.entry_id.lower()}"
     )
 
 
-async def test_panel_unregistered_with_token(
+async def test_panel_unregistered_with_entry_id(
     hass, mock_unregister_lovelace_resource, mock_remove_panel
 ):
-    """Test that panel is unregistered using the same token-based URL path."""
+    """The panel is unregistered under the same entry-based URL path."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={
@@ -621,10 +741,10 @@ async def test_panel_unregistered_with_token(
         },
     )
     entry.add_to_hass(hass)
-    hass.data.setdefault(DOMAIN, {})["token"] = entry
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = entry
     result = await scrypted.async_unload_entry(hass, entry)
     assert result is True
-    assert mock_remove_panel.removed_panels == [f"{DOMAIN}_token"]
+    assert mock_remove_panel.removed_panels == [f"{DOMAIN}_{entry.entry_id.lower()}"]
 
 
 async def test_panel_reload_uses_consistent_url_path(
@@ -633,7 +753,7 @@ async def test_panel_reload_uses_consistent_url_path(
     """Test that panel can be reloaded without 'Overwriting panel' errors.
 
     This verifies that both registration and unregistration use the same
-    token-based URL path, allowing clean reloads.
+    entry-based URL path, allowing clean reloads.
     """
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -655,20 +775,18 @@ async def test_panel_reload_uses_consistent_url_path(
     # First setup
     result = await scrypted.async_setup_entry(hass, entry)
     assert result is True
-    assert f"{DOMAIN}_token" in mock_panel_lifecycle["registered"]
+    panel = f"{DOMAIN}_{entry.entry_id.lower()}"
+    assert panel in mock_panel_lifecycle["registered"]
 
     # Unload
     result = await scrypted.async_unload_entry(hass, entry)
     assert result is True
-    assert f"{DOMAIN}_token" not in mock_panel_lifecycle["registered"]
-
-    # Re-add token mapping for second setup
-    hass.data.setdefault(DOMAIN, {})
+    assert panel not in mock_panel_lifecycle["registered"]
 
     # Second setup (simulating reload) - should not raise ValueError
     result = await scrypted.async_setup_entry(hass, entry)
     assert result is True
-    assert f"{DOMAIN}_token" in mock_panel_lifecycle["registered"]
+    assert panel in mock_panel_lifecycle["registered"]
 
 
 async def test_setup_entry_creates_client_and_unloads(hass):
@@ -919,8 +1037,8 @@ async def test_failed_reconnect_on_reload_prunes_nothing(hass, fake_sdk):
     assert device_registry.async_get(ghost.id) is not None
 
 
-async def test_failed_connect_does_not_publish_token(hass, mock_forward_entry_setups):
-    """A setup that cannot connect leaves no token mapping behind."""
+async def test_failed_connect_does_not_publish_entry(hass, mock_forward_entry_setups):
+    """A setup that cannot connect leaves no proxy mapping behind."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={
@@ -948,8 +1066,8 @@ async def test_failed_connect_does_not_publish_token(hass, mock_forward_entry_se
     ):
         await scrypted.async_setup_entry(hass, entry)
 
-    # The proxy view resolves entries through hass.data; a token left there
-    # would keep serving an entry that never loaded.
+    # The proxy view resolves entries through hass.data; an entry left there
+    # would keep being served although it never loaded.
     assert not hass.data.get(DOMAIN)
 
 
@@ -1012,4 +1130,11 @@ async def test_panel_config_names_its_own_entry(
     # All entries share the ha-panel-scrypted element, which reads this to
     # decide which entry's Scrypted page to show.
     config = mock_register_built_in_panel.captured_kwargs["config"]
-    assert config["iframe_url"] == f"/api/{DOMAIN}/token/entrypoint.html"
+    assert config["iframe_url"] == f"/api/{DOMAIN}/{entry.entry_id}/entrypoint.html"
+    assert (
+        config["_panel_custom"]["module_url"]
+        == f"/api/{DOMAIN}/{entry.entry_id}/entrypoint.js"
+    )
+    # The Scrypted token appears nowhere a browser can see it.
+    kwargs = mock_register_built_in_panel.captured_kwargs
+    assert "token" not in repr(kwargs)

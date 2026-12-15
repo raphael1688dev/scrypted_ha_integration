@@ -148,9 +148,6 @@
       }
     },
     "sensor": {
-      "token": {
-        "name": "Token"
-      },
       "temperature": {
         "name": "Temperature"
       },

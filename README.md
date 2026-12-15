@@ -16,7 +16,7 @@ Requires Home Assistant 2026.11 or newer.
 <!-- ha-marketplace:exclude-start -->
 Install it from this repository. The Scrypted documentation's Home Assistant
 page installs the original integration instead, so use these steps for
-installing and that page only for the Scrypted side (NVR cards, the token).
+installing and that page only for the Scrypted side (NVR cards).
 
 In the **Marketplace**, choose **Add from a GitHub link**, enter
 `https://github.com/raphael1688dev/scrypted_ha_integration` with type
@@ -163,29 +163,41 @@ title and icon there automatically.
 ## Security
 
 The integration logs in to Scrypted as the account you configure, and every
-part of it acts as that account. The sidebar panel, the camera card and the
-media browser reach Scrypted through Home Assistant at
-`/api/scrypted/<token>/…`. That path needs no Home Assistant login: the token
-in it is the credential.
+part of it acts as that account. The sidebar panel, the camera card, the NVR
+cards and the media browser reach Scrypted through Home Assistant at
+`/api/scrypted/<entry id>/…`. The Scrypted token never leaves Home Assistant:
+the proxy adds it to the requests it forwards, and strips it from Scrypted's
+login replies.
 
+- The proxy needs a Home Assistant login. Pages the browser loads itself (the
+  panel, the cards, media thumbnails) can't send Home Assistant's bearer
+  token, so the integration's scripts first ask Home Assistant for a
+  short-lived session cookie (HttpOnly, 15 minutes, renewed while the page is
+  open). Media URLs are signed by Home Assistant instead.
 - Every Home Assistant user, administrator or not, can open the sidebar panel
-  and so obtain the token. The panel stays open to all users because the
-  camera card finds Scrypted through it, including on non-administrator
-  accounts such as wall tablets.
-- The diagnostic **Token** sensor shows the same token, so it can be copied
-  into Scrypted's notifier settings. Home Assistant's recorder keeps its
-  history; to stop that, exclude it in `configuration.yaml`:
-
-  ```yaml
-  recorder:
-    exclude:
-      entity_globs:
-        - sensor.scrypted*token*
-  ```
+  and so act as the configured Scrypted account. The panel stays open to all
+  users because the camera card finds Scrypted through it, including on
+  non-administrator accounts such as wall tablets.
 
 Treat every Home Assistant account as having the configured Scrypted
 account's access. If that is too much, set the integration up with a Scrypted
 user that only has the permissions you want Home Assistant to have.
+
+### Upgrading from 1.0.6 or earlier
+
+Up to 1.0.6 the token was the proxy's key, needed no Home Assistant login, and
+also showed up in a **Token** sensor, the panel address, the NVR card resource
+URLs and media URLs. The update removes the sensor and purges its recorded
+history, and moves NVR card resources to `/api/scrypted/<entry id>/nvr-cards.js`.
+Copies of the old token may still sit in backups, logs and browser history, so:
+
+- **Change the Scrypted password** of the account the integration uses, then
+  enter the new one when Home Assistant asks. That issues a new token and
+  invalidates the old one.
+- Bookmarks of the panel stop working: its address is now
+  `/scrypted_<entry id>`.
+- If your dashboard resources are managed in YAML, the log names the URL to
+  replace the two old `web-components` entries with.
 
 ## Development
 

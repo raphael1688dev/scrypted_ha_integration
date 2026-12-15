@@ -6,72 +6,112 @@ from types import SimpleNamespace
 
 from pytest_homeassistant.common import MockConfigEntry
 
-from homeassistant.const import CONF_HOST, CONF_NAME, EntityCategory
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import ServiceCall
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.scrypted import ScryptedRuntimeData, sensor
-from custom_components.scrypted.const import DOMAIN
+from custom_components.scrypted.const import (
+    CONF_AUTO_REGISTER_RESOURCES,
+    CONF_DEVICE_TYPES,
+    CONF_ENABLE_ENTITIES,
+    CONF_SCRYPTED_NVR,
+    DOMAIN,
+)
 from custom_components.scrypted.sensor import SENSORS, ScryptedSensor
 from tests.conftest import setup_entry
-from tests.const import EXAMPLE_HOST
 
 
-def test_sensor_attributes():
-    """The token sensor is named by translation and belongs to the server device."""
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={CONF_HOST: EXAMPLE_HOST},
-        options={CONF_NAME: "My Scrypted"},
-    )
-    entity = sensor.ScryptedTokenSensor(entry, "token")
-    assert entity.has_entity_name is True
-    assert entity.translation_key == "token"
-    # Not the host, so changing the host keeps the same entity.
-    assert entity.unique_id == f"{entry.entry_id}_token"
-    assert entity.native_value == "token"
-    assert entity.extra_state_attributes[CONF_HOST] == EXAMPLE_HOST
-    assert entity.entity_category is EntityCategory.DIAGNOSTIC
-    assert entity.device_info.identifiers == {(DOMAIN, entry.entry_id)}
-    assert entity.device_info.name == "My Scrypted"
-
-
-async def test_async_setup_entry_adds_token_sensor(hass):
-    """The token comes from the entry's runtime data."""
-    entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: EXAMPLE_HOST})
-    entry.add_to_hass(hass)
-    entry.runtime_data = SimpleNamespace(client=None, token="token")
-    added = []
-
-    def _add_entities(entities):
-        added.extend(entities)
-
-    await sensor.async_setup_entry(hass, entry, _add_entities)
-    assert len(added) == 1
-    assert added[0].native_value == "token"
-
-
-async def test_token_sensor_survives_a_host_change(hass):
-    """Reconfiguring the host keeps one token sensor, under the same entity ID."""
+async def test_no_token_sensor(hass):
+    """The Scrypted token is never published as an entity."""
     entry = await setup_entry(hass)
     registry = er.async_get(hass)
-    entity_id = registry.async_get_entity_id(
-        "sensor", DOMAIN, f"{entry.entry_id}_token"
+    assert (
+        registry.async_get_entity_id(
+            "sensor", DOMAIN, sensor.token_sensor_unique_id(entry)
+        )
+        is None
     )
-    assert hass.states.get(entity_id).name == "Scrypted Token"
+    assert not [state for state in hass.states.async_all() if state.state == "token"]
 
-    hass.config_entries.async_update_entry(
-        entry, data={**entry.data, CONF_HOST: "5.6.7.8"}
+
+def _retired_token_sensor(hass) -> tuple[MockConfigEntry, str]:
+    """Add an entry whose registry still holds the retired token sensor."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            "host": "1.2.3.4",
+            "username": "u",
+            "password": "p",
+        },
+        options={
+            CONF_AUTO_REGISTER_RESOURCES: False,
+            CONF_SCRYPTED_NVR: False,
+            CONF_ENABLE_ENTITIES: True,
+            CONF_DEVICE_TYPES: ["Camera"],
+        },
+        minor_version=2,
     )
-    assert await hass.config_entries.async_reload(entry.entry_id)
+    entry.add_to_hass(hass)
+    entity_id = (
+        er.async_get(hass)
+        .async_get_or_create(
+            "sensor",
+            DOMAIN,
+            sensor.token_sensor_unique_id(entry),
+            config_entry=entry,
+        )
+        .entity_id
+    )
+    return entry, entity_id
+
+
+async def _set_up(hass, entry) -> None:
+    assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    token_sensors = [
-        e
-        for e in er.async_entries_for_config_entry(registry, entry.entry_id)
-        if e.unique_id.endswith("_token")
-    ]
-    assert [e.entity_id for e in token_sensors] == [entity_id]
-    assert hass.states.get(entity_id).attributes[CONF_HOST] == "5.6.7.8"
+
+async def test_setup_removes_the_token_sensor_and_its_history(hass):
+    """Setup purges the retired sensor's recorded token, then removes it."""
+    entry, entity_id = _retired_token_sensor(hass)
+    purged = []
+
+    async def _purge(call: ServiceCall) -> None:
+        purged.append(dict(call.data))
+
+    hass.services.async_register("recorder", "purge_entities", _purge)
+
+    await _set_up(hass, entry)
+
+    assert purged == [{"entity_id": [entity_id], "keep_days": 0}]
+    assert er.async_get(hass).async_get(entity_id) is None
+
+
+async def test_setup_removes_the_token_sensor_without_a_recorder(hass):
+    """Without the recorder there is no history to purge; the sensor still goes."""
+    entry, entity_id = _retired_token_sensor(hass)
+
+    await _set_up(hass, entry)
+
+    assert er.async_get(hass).async_get(entity_id) is None
+
+
+async def test_setup_removes_the_token_sensor_when_the_purge_fails(hass, caplog):
+    """A failed purge is logged and does not keep the sensor or fail setup."""
+    entry, entity_id = _retired_token_sensor(hass)
+
+    async def _purge(call: ServiceCall) -> None:
+        raise HomeAssistantError("database is busy")
+
+    hass.services.async_register("recorder", "purge_entities", _purge)
+
+    await _set_up(hass, entry)
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert er.async_get(hass).async_get(entity_id) is None
+    assert "Could not purge the recorded history" in caplog.text
+    assert "database is busy" in caplog.text
 
 
 async def test_device_sensors_created(hass, fake_sdk):

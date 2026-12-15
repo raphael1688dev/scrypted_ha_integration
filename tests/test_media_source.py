@@ -3,10 +3,13 @@
 from datetime import timedelta
 from unittest.mock import AsyncMock, Mock, patch
 
+from aiohttp import web
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
+from yarl import URL
 
 from homeassistant.components import media_source
+from homeassistant.components.http.auth import SIGN_QUERY_PARAM
 from homeassistant.components.media_player import BrowseError
 from homeassistant.components.media_source import Unresolvable
 from homeassistant.components.stream import FORMAT_CONTENT_TYPE, HLS_PROVIDER
@@ -14,6 +17,7 @@ from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
 from custom_components import scrypted
+from custom_components.scrypted import http as scrypted_http
 from custom_components.scrypted.const import (
     CONF_AUTO_REGISTER_RESOURCES,
     CONF_DEVICE_TYPES,
@@ -21,7 +25,6 @@ from custom_components.scrypted.const import (
     CONF_SCRYPTED_NVR,
     DOMAIN,
 )
-from custom_components.scrypted.media_source import _entry_token
 from tests.conftest import setup_entry, video_clip
 
 
@@ -90,9 +93,12 @@ async def test_browse_day_lists_clips_with_one_rpc(hass, fake_sdk):
     ]
     clip = day.children[0]
     assert clip.can_play and not clip.can_expand
-    assert (
-        clip.thumbnail == "/api/scrypted/token/endpoint/@scrypted/nvr/public/clip1.jpg"
+    # Keyed by entry, not token, and signed: <img> requests carry no HA auth.
+    thumbnail = URL(clip.thumbnail)
+    assert thumbnail.path == (
+        f"/api/scrypted/{entry.entry_id}/endpoint/@scrypted/nvr/public/clip1.jpg"
     )
+    assert set(thumbnail.query) == {SIGN_QUERY_PARAM}
 
 
 async def test_day_window_spans_dst_transition(hass, fake_sdk):
@@ -118,7 +124,10 @@ async def test_resolve_clip_with_resources(hass, fake_sdk):
     play = await media_source.async_resolve_media(
         hass, f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}/clip1", None
     )
-    assert play.url == "/api/scrypted/token/endpoint/@scrypted/nvr/public/clip1.mp4"
+    # Home Assistant signs a resolved relative URL before handing it out.
+    assert play.url == (
+        f"/api/scrypted/{entry.entry_id}/endpoint/@scrypted/nvr/public/clip1.mp4"
+    )
     assert play.mime_type == "video/mp4"
 
 
@@ -268,13 +277,6 @@ async def test_resolve_malformed_identifier(hass, fake_sdk):
         )
 
 
-async def test_entry_token_missing_raises_browse_error(hass, fake_sdk):
-    """Entry token missing raises browse error."""
-    await setup_media_source(hass)
-    with pytest.raises(BrowseError, match="missing"):
-        _entry_token(hass, "missing")
-
-
 async def test_browse_root_with_multiple_entries_lists_entries(hass, fake_sdk):
     """Browse root with multiple entries lists entries."""
     entry1 = await setup_media_source(hass)
@@ -355,3 +357,56 @@ async def test_resolve_empty_video_href_falls_back_to_stream(hass, fake_sdk):
     device.getVideoClip.assert_awaited_once_with("clip1")
     # The stream must not outlive a session that never produces data.
     stream.add_provider.return_value.idle_timer.start.assert_called_once()
+
+
+async def test_signed_media_urls_open_the_proxy(
+    hass, fake_sdk, hass_client_no_auth, hass_ws_client
+):
+    """Through the real server: signed media URLs need no bearer token.
+
+    The thumbnail and the resolved clip URL each carry their own signature, so
+    a browser or media player gets through, while the same path unsigned is
+    refused.
+    """
+    entry = await setup_media_source(hass)
+    device = fake_sdk.systemManager.getDeviceById("cam1")
+    device.getVideoClips.return_value = [video_clip("clip1", today_ms())]
+    day_id = dt_util.now().strftime("%Y-%m-%d")
+
+    day = await media_source.async_browse_media(
+        hass, f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}"
+    )
+    thumbnail = day.children[0].thumbnail
+
+    ws = await hass_ws_client(hass)
+    await ws.send_json(
+        {
+            "id": 1,
+            "type": "media_source/resolve_media",
+            "media_content_id": (
+                f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}/clip1"
+            ),
+        }
+    )
+    resolved = await ws.receive_json()
+    assert resolved["success"], resolved
+    clip_url = resolved["result"]["url"]
+    assert SIGN_QUERY_PARAM in URL(clip_url).query
+
+    browser = await hass_client_no_auth()
+    with patch.object(
+        scrypted_http.ScryptedView,
+        "_handle_request",
+        # A fresh response each time: a sent one can't be sent again.
+        AsyncMock(side_effect=lambda *_: web.Response(text="proxied")),
+    ) as handle_request:
+        for url in (thumbnail, clip_url):
+            resp = await browser.get(url)
+            assert resp.status == 200, url
+        unsigned = await browser.get(URL(thumbnail).path)
+    assert unsigned.status == 401
+    assert handle_request.await_count == 2
+    # The signature is Home Assistant's, not Scrypted's: it is not forwarded.
+    for call in handle_request.await_args_list:
+        request = call.args[0]
+        assert SIGN_QUERY_PARAM not in dict(scrypted_http._upstream_query(request))

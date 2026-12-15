@@ -4,25 +4,36 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 from aiohttp import hdrs, web
-from aiohttp.web_exceptions import HTTPBadGateway, HTTPBadRequest, HTTPNotFound
+from aiohttp.web_exceptions import (
+    HTTPBadGateway,
+    HTTPBadRequest,
+    HTTPNotFound,
+    HTTPUnauthorized,
+)
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
+from homeassistant.components.http import KEY_HASS_USER
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
 
 from custom_components.scrypted import http
 from custom_components.scrypted.const import (
+    CARDS_JS_FILENAME,
     CONF_SCRYPTED_NVR,
     DEFAULT_SCRYPTED_PORT,
     DOMAIN,
     ENTRYPOINT_HTML_FILENAME,
     ENTRYPOINT_JS_FILENAME,
     LIT_CORE_FILENAME,
+    SESSION_COOKIE,
+    SESSION_JS_FILENAME,
+    SESSION_TTL_SECONDS,
 )
 from tests.conftest import setup_entry
 from tests.const import (
@@ -39,14 +50,15 @@ from tests.const import (
 def _register_entry(
     hass, token: str = TOKEN, host: str = HOST_WITH_PORT, **kwargs
 ) -> MockConfigEntry:
-    """Create and register a config entry stored under hass.data for the view."""
+    """Create and register a set-up config entry, as the view finds it."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={CONF_HOST: host, **kwargs.get("data", {})},
         options=kwargs.get("options", {}),
     )
     entry.add_to_hass(hass)
-    hass.data.setdefault(DOMAIN, {})[token] = entry
+    entry.runtime_data = SimpleNamespace(token=token)
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = entry
     return entry
 
 
@@ -79,8 +91,8 @@ async def test_retrieve_token_builds_request(
 ):
     """Token retrieval should build the login request and return the token."""
     mock_response = AsyncMock()
-    mock_response.release = MagicMock()
     mock_response.json = AsyncMock(return_value=login_success_fixture)
+    mock_response.release = MagicMock()
 
     mock_session = MagicMock(spec=aiohttp.ClientSession)
     mock_session.get = AsyncMock(return_value=mock_response)
@@ -106,8 +118,8 @@ async def test_retrieve_token_encodes_credentials_as_utf8(login_success_fixture)
     reached scrypted garbled and the login failed.
     """
     mock_response = AsyncMock()
-    mock_response.release = MagicMock()
     mock_response.json = AsyncMock(return_value=login_success_fixture)
+    mock_response.release = MagicMock()
     mock_session = MagicMock(spec=aiohttp.ClientSession)
     mock_session.get = AsyncMock(return_value=mock_response)
 
@@ -123,8 +135,8 @@ async def test_retrieve_token_encodes_credentials_as_utf8(login_success_fixture)
 async def test_retrieve_token_no_token_in_response(login_error_not_logged_in_fixture):
     """A login answered without a token raises InvalidAuth."""
     mock_response = AsyncMock()
-    mock_response.release = MagicMock()
     mock_response.json = AsyncMock(return_value=login_error_not_logged_in_fixture)
+    mock_response.release = MagicMock()
 
     mock_session = AsyncMock(spec=aiohttp.ClientSession)
     mock_session.get = AsyncMock(return_value=mock_response)
@@ -163,7 +175,7 @@ async def test_retrieve_token_invalid_host_too_many_colons():
 async def test_view_attributes(scrypted_view):
     """Test ScryptedView has correct attributes."""
     assert scrypted_view.name == "api:scrypted"
-    assert scrypted_view.url == "/api/scrypted/{token}/{path:.*}"
+    assert scrypted_view.url == "/api/scrypted/{entry_id}/{path:.*}"
     assert scrypted_view.requires_auth is False
 
 
@@ -180,38 +192,38 @@ async def test_view_attributes(scrypted_view):
 )
 async def test_create_url_builds_https_urls(hass, scrypted_view, host, path, expected):
     """Ensure _create_url applies default port and quoting rules."""
-    _register_entry(hass, host=host)
+    entry = _register_entry(hass, host=host)
 
-    assert scrypted_view._create_url(TOKEN, path) == expected
+    assert scrypted_view._create_url(entry, path) == expected
 
 
 async def test_create_url_invalid_host(hass, scrypted_view):
     """Test URL creation fails for invalid host."""
-    _register_entry(hass, host=f"{HOST_WITH_PORT}:extra")
+    entry = _register_entry(hass, host=f"{HOST_WITH_PORT}:extra")
 
     with pytest.raises(http.InvalidHost, match="invalid Scrypted host"):
-        scrypted_view._create_url(TOKEN, "path")
+        scrypted_view._create_url(entry, "path")
 
 
 async def test_create_url_raises_on_invalid_url(hass, scrypted_view):
     """Test _create_url raises HTTPBadRequest for malformed URLs."""
-    _register_entry(hass)
+    entry = _register_entry(hass)
 
     with patch(
         "custom_components.scrypted.http.URL", side_effect=ValueError("invalid")
     ):
         with pytest.raises(HTTPBadRequest):
-            scrypted_view._create_url(TOKEN, GENERIC_PATH)
+            scrypted_view._create_url(entry, GENERIC_PATH)
 
 
 async def test_create_url_rejects_path_outside_base(hass, scrypted_view):
     """Test _create_url rejects paths that don't stay within base path."""
-    _register_entry(hass)
+    entry = _register_entry(hass)
 
     fake_url = SimpleNamespace(path="badpath")
     with patch("custom_components.scrypted.http.URL", return_value=fake_url):
         with pytest.raises(HTTPBadRequest):
-            scrypted_view._create_url(TOKEN, GENERIC_PATH)
+            scrypted_view._create_url(entry, GENERIC_PATH)
 
 
 # ---------------------------------------------------------------------------
@@ -330,85 +342,139 @@ def test_init_header_raises_on_missing_peername(mock_web_request):
 
 
 @pytest.mark.parametrize(
-    ("path", "token", "expected_strings"),
+    ("path", "expected"),
     [
-        (LIT_CORE_FILENAME, TOKEN, ("lit-core-content",)),
-        (ENTRYPOINT_JS_FILENAME, "my_token", ("scrypted", "my_token")),
+        (LIT_CORE_FILENAME, "lit-core-content"),
+        (ENTRYPOINT_JS_FILENAME, "scrypted js-content"),
+        (SESSION_JS_FILENAME, "scrypted_session session-content"),
+        (CARDS_JS_FILENAME, "cards-content"),
     ],
 )
-async def test_handle_static_js(
-    hass, scrypted_view, mock_web_request, path, token, expected_strings
-):
-    """Static JS assets should be served with cache disabled."""
-    _register_entry(hass, token=token)
-    request = mock_web_request()
-    response = await scrypted_view._handle(request, token, path)
+async def test_handle_static_js(scrypted_view, mock_web_request, path, expected):
+    """Public modules are served without auth, for any entry, with cache disabled."""
+    request = mock_web_request(authenticated=False)
+    response = await scrypted_view._handle(request, "unknown-entry", path)
 
-    body_text = _body_text(response)
-    for expected in expected_strings:
-        assert expected in body_text
+    assert _body_text(response) == expected
     assert response.headers["Content-Type"] == "text/javascript"
+    assert response.headers["Cache-Control"] == "no-store, max-age=0"
+    scrypted_view._session.request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("entry_kwargs", "ui"),
+    [
+        ({}, "core"),
+        ({"options": {CONF_SCRYPTED_NVR: True}}, "nvr"),
+        ({"data": {CONF_SCRYPTED_NVR: True}}, "nvr"),
+        (
+            {"data": {CONF_SCRYPTED_NVR: True}, "options": {CONF_SCRYPTED_NVR: False}},
+            "core",
+        ),
+    ],
+)
+async def test_handle_entrypoint_html(
+    hass, scrypted_view, mock_web_request, entry_kwargs, ui
+):
+    """entrypoint.html names the registered entry and the UI its options select."""
+    entry = _register_entry(hass, **entry_kwargs)
+
+    request = mock_web_request()
+    response = await scrypted_view._handle(
+        request, entry.entry_id, ENTRYPOINT_HTML_FILENAME
+    )
+
+    assert _body_text(response) == (
+        f"scrypted /api/scrypted/{entry.entry_id}/ {ui} html-content"
+    )
+    assert response.headers["Content-Type"] == "text/html"
     assert response.headers["Cache-Control"] == "no-store, max-age=0"
 
 
 @pytest.mark.parametrize(
-    "path",
-    [LIT_CORE_FILENAME, ENTRYPOINT_JS_FILENAME, ENTRYPOINT_HTML_FILENAME, API_PATH],
+    "path", [ENTRYPOINT_HTML_FILENAME, GENERIC_PATH, "login", "unknown.js"]
 )
-async def test_handle_unknown_token_is_not_found(
+async def test_handle_rejects_unauthenticated(
     hass, scrypted_view, mock_web_request, path
 ):
-    """An unknown token is a plain 404: the view needs no login, so no traceback."""
-    _register_entry(hass)
+    """Without Home Assistant auth or a session nothing entry-specific is served."""
+    entry = _register_entry(hass)
+    scrypted_view._session.ws_connect = MagicMock()
+    request = mock_web_request(
+        authenticated=False,
+        headers={"Connection": "Upgrade", "Upgrade": "websocket"},
+    )
+
+    with pytest.raises(HTTPUnauthorized):
+        await scrypted_view._handle(request, entry.entry_id, path)
+
+    scrypted_view._session.request.assert_not_called()
+    scrypted_view._session.ws_connect.assert_not_called()
+
+
+async def test_handle_rejects_unknown_session(hass, scrypted_view, mock_web_request):
+    """A cookie that isn't a live session is no better than none."""
+    entry = _register_entry(hass)
+    request = mock_web_request(authenticated=False, cookies={SESSION_COOKIE: "made-up"})
+
+    with pytest.raises(HTTPUnauthorized):
+        await scrypted_view._handle(request, entry.entry_id, GENERIC_PATH)
+
+
+async def test_handle_rejects_unauthenticated_before_the_entry_lookup(
+    scrypted_view, mock_web_request
+):
+    """Unauthenticated callers can't probe which entry IDs exist."""
+    request = mock_web_request(authenticated=False)
+
+    with pytest.raises(HTTPUnauthorized):
+        await scrypted_view._handle(request, "unknown-entry", GENERIC_PATH)
+
+
+async def test_handle_unknown_entry_is_not_found(scrypted_view, mock_web_request):
+    """An authenticated request for an entry that isn't set up gets a 404."""
     with pytest.raises(HTTPNotFound):
-        await scrypted_view._handle(mock_web_request(), "not-a-token", path)
+        await scrypted_view._handle(
+            mock_web_request(), "unknown-entry", ENTRYPOINT_HTML_FILENAME
+        )
+    scrypted_view._session.request.assert_not_called()
 
 
-async def test_handle_without_loaded_entries_is_not_found(
+async def test_handle_unknown_entry_without_domain_data(
     hass, scrypted_view, mock_web_request
 ):
-    """With no entry loaded at all the view still answers 404."""
-    hass.data.pop(DOMAIN, None)
+    """With no entry set up at all the proxy still answers 404."""
+    hass.data.pop(DOMAIN)
     with pytest.raises(HTTPNotFound):
-        await scrypted_view._handle(mock_web_request(), TOKEN, API_PATH)
+        await scrypted_view._handle(mock_web_request(), "unknown-entry", GENERIC_PATH)
 
 
-async def test_unknown_token_logs_nothing(hass, hass_client_no_auth, caplog):
-    """Through the real server: 404 and no error in the log."""
-    await setup_entry(hass)
-    client = await hass_client_no_auth()
-    resp = await client.get(f"/api/{DOMAIN}/not-a-token/endpoint/x")
-    assert resp.status == 404
-    assert not [r for r in caplog.records if r.levelname in ("ERROR", "CRITICAL")]
-
-
-@pytest.mark.parametrize(
-    ("entry_kwargs", "expected_substring", "forbidden"),
-    [
-        ({}, "core html-content", "nvr"),
-        ({"options": {CONF_SCRYPTED_NVR: True}}, "nvr html-content", None),
-        ({"data": {CONF_SCRYPTED_NVR: True}}, "nvr html-content", None),
-    ],
-)
-async def test_handle_entrypoint_html(
-    hass, scrypted_view, mock_web_request, entry_kwargs, expected_substring, forbidden
+async def test_handle_accepts_a_session_cookie(
+    hass, scrypted_view, mock_web_request, proxy_sessions
 ):
-    """entrypoint.html should respect NVR flag from config entry data or options."""
-    _register_entry(hass, **entry_kwargs)
+    """A live session stands in for Home Assistant auth."""
+    entry = _register_entry(hass)
+    session_id = proxy_sessions.issue("user", None)
+    request = mock_web_request(
+        authenticated=False,
+        headers={"Connection": "keep-alive"},
+        cookies={SESSION_COOKIE: session_id},
+    )
 
-    request = mock_web_request()
-    response = await scrypted_view._handle(request, TOKEN, ENTRYPOINT_HTML_FILENAME)
+    with patch(
+        "custom_components.scrypted.http.ScryptedView._handle_request",
+        new_callable=AsyncMock,
+        return_value="proxied",
+    ) as mock_req:
+        response = await scrypted_view._handle(request, entry.entry_id, API_PATH)
 
-    body_text = _body_text(response)
-    assert expected_substring in body_text
-    if forbidden:
-        assert forbidden not in body_text
-    assert response.headers["Content-Type"] == "text/html"
+    mock_req.assert_called_once_with(request, entry, API_PATH)
+    assert response == "proxied"
 
 
 async def test_handle_proxies_to_websocket(hass, scrypted_view, mock_web_request):
     """Test _handle delegates to _handle_websocket for websocket requests."""
-    _register_entry(hass)
+    entry = _register_entry(hass)
     request = mock_web_request(
         headers={"Connection": "Upgrade", "Upgrade": "websocket"}
     )
@@ -419,15 +485,15 @@ async def test_handle_proxies_to_websocket(hass, scrypted_view, mock_web_request
         new_callable=AsyncMock,
         return_value=mock_ws_response,
     ) as mock_ws:
-        response = await scrypted_view._handle(request, TOKEN, GENERIC_PATH)
+        response = await scrypted_view._handle(request, entry.entry_id, GENERIC_PATH)
 
-    mock_ws.assert_called_once_with(request, TOKEN, GENERIC_PATH)
+    mock_ws.assert_called_once_with(request, entry, GENERIC_PATH)
     assert response == mock_ws_response
 
 
 async def test_handle_proxies_to_request(hass, scrypted_view, mock_web_request):
     """Test _handle delegates to _handle_request for regular requests."""
-    _register_entry(hass)
+    entry = _register_entry(hass)
     request = mock_web_request(headers={"Connection": "keep-alive"})
 
     mock_response = MagicMock()
@@ -436,9 +502,9 @@ async def test_handle_proxies_to_request(hass, scrypted_view, mock_web_request):
         new_callable=AsyncMock,
         return_value=mock_response,
     ) as mock_req:
-        response = await scrypted_view._handle(request, TOKEN, API_PATH)
+        response = await scrypted_view._handle(request, entry.entry_id, API_PATH)
 
-    mock_req.assert_called_once_with(request, TOKEN, API_PATH)
+    mock_req.assert_called_once_with(request, entry, API_PATH)
     assert response == mock_response
 
 
@@ -446,7 +512,7 @@ async def test_handle_raises_bad_gateway_on_client_error(
     hass, scrypted_view, mock_web_request
 ):
     """Test _handle raises HTTPBadGateway on aiohttp.ClientError."""
-    _register_entry(hass)
+    entry = _register_entry(hass)
     request = mock_web_request(headers={"Connection": "keep-alive"})
 
     with patch(
@@ -455,7 +521,7 @@ async def test_handle_raises_bad_gateway_on_client_error(
         side_effect=aiohttp.ClientError(),
     ):
         with pytest.raises(HTTPBadGateway):
-            await scrypted_view._handle(request, TOKEN, API_PATH)
+            await scrypted_view._handle(request, entry.entry_id, API_PATH)
 
 
 @pytest.mark.parametrize(
@@ -465,13 +531,28 @@ async def test_handle_raises_bad_gateway_on_client_error(
         ({}, ()),
     ],
 )
+@pytest.mark.parametrize(
+    ("query", "expected_suffix"),
+    [
+        ({"a": "1", "authSig": "signature"}, "?a=1"),
+        ({"authSig": "signature"}, ""),
+        ({}, ""),
+    ],
+)
 async def test_handle_websocket_builds_headers_and_query(
-    hass, scrypted_view, mock_web_request, headers, expected_protocols
+    hass,
+    scrypted_view,
+    mock_web_request,
+    headers,
+    expected_protocols,
+    query,
+    expected_suffix,
 ):
-    """_handle_websocket should set auth headers, protocols, and include query."""
-    _register_entry(hass)
-    request = mock_web_request(headers=headers)
-    request.query_string = "a=1"
+    """_handle_websocket sets Scrypted's auth and protocols, forwarding the query."""
+    entry = _register_entry(hass)
+    request = mock_web_request(
+        headers={**headers, "authorization": "Bearer ha-access-token"}, query=query
+    )
 
     fake_server_ws = AsyncMock()
     fake_server_ws.closed = False
@@ -504,13 +585,16 @@ async def test_handle_websocket_builds_headers_and_query(
             AsyncMock(return_value=None),
         ) as forward,
     ):
-        response = await scrypted_view._handle_websocket(request, TOKEN, API_PATH)
+        response = await scrypted_view._handle_websocket(request, entry, API_PATH)
 
-    expected_url = f"https://{HOST_WITH_PORT}/{API_PATH}?a=1"
+    expected_url = f"https://{HOST_WITH_PORT}/{API_PATH}{expected_suffix}"
     scrypted_view._session.ws_connect.assert_called_once()
     call_args = scrypted_view._session.ws_connect.call_args
     assert call_args.args[0] == expected_url
-    assert call_args.kwargs["headers"]["Authorization"] == f"Bearer {TOKEN}"
+    forwarded = call_args.kwargs["headers"]
+    assert [v for k, v in forwarded.items() if k.lower() == "authorization"] == [
+        f"Bearer {TOKEN}"
+    ]
     assert call_args.kwargs["protocols"] == expected_protocols
     fake_server_ws.prepare.assert_awaited_once_with(request)
     assert response == fake_server_ws
@@ -520,10 +604,18 @@ async def test_handle_websocket_builds_headers_and_query(
 class _FakeUpstreamResponse:
     """Minimal stand-in for an aiohttp.ClientResponse used as a context manager."""
 
-    def __init__(self, headers, chunks=(), body=b"", error=None, status=200):
+    def __init__(
+        self,
+        headers,
+        chunks=(),
+        body=b"",
+        error=None,
+        status=200,
+        content_type="application/json",
+    ):
         self.headers = headers
         self.status = status
-        self.content_type = "application/json"
+        self.content_type = content_type
         self.content = self
         self._chunks = chunks
         self._body = body
@@ -545,11 +637,10 @@ class _FakeUpstreamResponse:
         return False
 
 
-def _proxy_request(mock_web_request):
+def _proxy_request(mock_web_request, **kwargs):
     """Build a mock request suitable for _handle_request."""
-    request = mock_web_request()
+    request = mock_web_request(**kwargs)
     request.method = "GET"
-    request.query = {}
     request.content = b""
     return request
 
@@ -558,14 +649,14 @@ async def test_handle_request_returns_buffered_small_response(
     hass, scrypted_view, mock_web_request
 ):
     """_handle_request should buffer small responses into a plain web.Response."""
-    _register_entry(hass)
+    entry = _register_entry(hass)
     request = _proxy_request(mock_web_request)
     upstream = _FakeUpstreamResponse(
         {hdrs.CONTENT_LENGTH: "5", "X-Test": "1"}, body=b"hello"
     )
     scrypted_view._session.request = MagicMock(return_value=upstream)
 
-    response = await scrypted_view._handle_request(request, TOKEN, API_PATH)
+    response = await scrypted_view._handle_request(request, entry, API_PATH)
 
     assert isinstance(response, web.Response)
     assert response.status == 200
@@ -577,7 +668,7 @@ async def test_handle_request_streams_large_responses(
     hass, scrypted_view, mock_web_request
 ):
     """_handle_request should stream large responses."""
-    _register_entry(hass)
+    entry = _register_entry(hass)
     request = _proxy_request(mock_web_request)
     upstream = _FakeUpstreamResponse(
         {hdrs.CONTENT_LENGTH: "5000000", "X-Test": "1"}, chunks=(b"chunk1", b"chunk2")
@@ -591,7 +682,7 @@ async def test_handle_request_streams_large_responses(
     with patch(
         "custom_components.scrypted.http.web.StreamResponse", return_value=fake_stream
     ):
-        response = await scrypted_view._handle_request(request, TOKEN, API_PATH)
+        response = await scrypted_view._handle_request(request, entry, API_PATH)
 
     scrypted_view._session.request.assert_called_once()
     fake_stream.prepare.assert_awaited_once_with(request)
@@ -607,7 +698,7 @@ async def test_handle_request_stream_error_returns_partial_response(
     hass, scrypted_view, mock_web_request, error
 ):
     """_handle_request should swallow upstream stream errors and return the response."""
-    _register_entry(hass)
+    entry = _register_entry(hass)
     request = _proxy_request(mock_web_request)
     upstream = _FakeUpstreamResponse(
         {hdrs.CONTENT_LENGTH: "5000000"}, chunks=(b"chunk1",), error=error
@@ -621,7 +712,7 @@ async def test_handle_request_stream_error_returns_partial_response(
     with patch(
         "custom_components.scrypted.http.web.StreamResponse", return_value=fake_stream
     ):
-        response = await scrypted_view._handle_request(request, TOKEN, API_PATH)
+        response = await scrypted_view._handle_request(request, entry, API_PATH)
 
     fake_stream.write.assert_awaited_once_with(b"chunk1")
     assert response == fake_stream
@@ -723,20 +814,19 @@ def test_load_files():
     """Test load_files reads files and sets futures."""
     loop = asyncio.new_event_loop()
 
+    public = [
+        LIT_CORE_FILENAME,
+        ENTRYPOINT_JS_FILENAME,
+        SESSION_JS_FILENAME,
+        CARDS_JS_FILENAME,
+    ]
     view = SimpleNamespace(
-        lit_core=loop.create_future(),
-        entrypoint_js=loop.create_future(),
+        _public_files={name: loop.create_future() for name in public},
         entrypoint_html=loop.create_future(),
     )
 
-    file_contents = {
-        LIT_CORE_FILENAME: "lit content",
-        ENTRYPOINT_JS_FILENAME: "js content",
-        ENTRYPOINT_HTML_FILENAME: "html content",
-    }
-
     def fake_read_text(self, encoding="utf-8"):
-        return file_contents[self.name]
+        return f"{self.name} content"
 
     try:
         with patch("pathlib.Path.read_text", side_effect=fake_read_text, autospec=True):
@@ -744,9 +834,9 @@ def test_load_files():
 
         loop.run_until_complete(asyncio.sleep(0))
 
-        assert view.lit_core.result() == "lit content"
-        assert view.entrypoint_js.result() == "js content"
-        assert view.entrypoint_html.result() == "html content"
+        for name in public:
+            assert view._public_files[name].result() == f"{name} content"
+        assert view.entrypoint_html.result() == f"{ENTRYPOINT_HTML_FILENAME} content"
     finally:
         loop.close()
 
@@ -761,6 +851,8 @@ def test_load_files():
         # only other cookies' names that merely contain the word are kept
         ("my_login_user_token=keep", "my_login_user_token=keep"),
         ("login_user_token=only", ""),
+        # the proxy's own session is never Scrypted's business
+        ("scrypted_session=abc; theme=dark", "theme=dark"),
     ],
 )
 def test_strip_login_cookies(cookie, expected):
@@ -788,3 +880,293 @@ def test_init_header_omits_cookie_holding_only_the_login(mock_web_request):
     headers = http._init_header(request)
 
     assert all(name.lower() != "cookie" for name in headers)
+
+
+# ---------------------------------------------------------------------------
+# Proxy sessions
+# ---------------------------------------------------------------------------
+
+
+def test_sessions_issue_and_validate():
+    """An issued session is valid; unknown and missing IDs are not."""
+    sessions = http.ScryptedSessions()
+    session_id = sessions.issue("user", None)
+
+    assert len(session_id) >= 32
+    assert sessions.is_valid(session_id)
+    assert not sessions.is_valid("made-up")
+    assert not sessions.is_valid(None)
+
+
+def test_sessions_extend_the_same_users_session():
+    """Refreshing keeps the ID and pushes the expiry out."""
+    sessions = http.ScryptedSessions()
+    with patch("custom_components.scrypted.http.time.monotonic", return_value=1000.0):
+        session_id = sessions.issue("user", None)
+    with patch(
+        "custom_components.scrypted.http.time.monotonic",
+        return_value=1000.0 + SESSION_TTL_SECONDS - 1,
+    ):
+        assert sessions.issue("user", session_id) == session_id
+    with patch(
+        "custom_components.scrypted.http.time.monotonic",
+        return_value=1000.0 + SESSION_TTL_SECONDS + 1,
+    ):
+        assert sessions.is_valid(session_id)
+
+
+def test_sessions_never_extend_another_users_session():
+    """A cookie from another user, or an expired one, gets a fresh ID."""
+    sessions = http.ScryptedSessions()
+    theirs = sessions.issue("other", None)
+
+    mine = sessions.issue("user", theirs)
+    assert mine != theirs
+    assert sessions.issue("user", "made-up") not in (mine, theirs, "made-up")
+
+
+def test_sessions_expire():
+    """Sessions lapse after the TTL and are forgotten."""
+    sessions = http.ScryptedSessions()
+    with patch("custom_components.scrypted.http.time.monotonic", return_value=1000.0):
+        session_id = sessions.issue("user", None)
+    with patch(
+        "custom_components.scrypted.http.time.monotonic",
+        return_value=1000.0 + SESSION_TTL_SECONDS,
+    ):
+        assert not sessions.is_valid(session_id)
+    assert session_id not in sessions._sessions
+
+
+def test_sessions_prune_expired_on_issue():
+    """Issuing drops expired sessions, so the store can't grow without bound."""
+    sessions = http.ScryptedSessions()
+    with patch("custom_components.scrypted.http.time.monotonic", return_value=1000.0):
+        stale = sessions.issue("user", None)
+    with patch(
+        "custom_components.scrypted.http.time.monotonic",
+        return_value=1000.0 + SESSION_TTL_SECONDS,
+    ):
+        fresh = sessions.issue("user", stale)
+
+    assert fresh != stale
+    assert list(sessions._sessions) == [fresh]
+
+
+def _session_request(user_id="user", cookies=None, secure=True):
+    request = MagicMock(spec=web.Request)
+    request.__getitem__.side_effect = {KEY_HASS_USER: SimpleNamespace(id=user_id)}.get
+    request.cookies = cookies or {}
+    request.secure = secure
+    return request
+
+
+def test_session_view_attributes():
+    """The session endpoint requires Home Assistant auth."""
+    view = http.ScryptedSessionView(http.ScryptedSessions())
+    assert view.url == "/api/scrypted_session"
+    assert view.name == "api:scrypted_session"
+    assert view.requires_auth is True
+
+
+@pytest.mark.parametrize("secure", [True, False])
+async def test_session_view_sets_the_cookie(secure):
+    """The cookie is HttpOnly, SameSite=Strict, scoped to the proxy, and short-lived."""
+    sessions = http.ScryptedSessions()
+    view = http.ScryptedSessionView(sessions)
+
+    response = await view.post(_session_request(secure=secure))
+
+    cookie = response.cookies[SESSION_COOKIE]
+    assert sessions.is_valid(cookie.value)
+    assert cookie["httponly"] is True
+    assert cookie["samesite"] == "Strict"
+    assert cookie["path"] == "/api/scrypted/"
+    assert cookie["max-age"] == str(SESSION_TTL_SECONDS)
+    assert bool(cookie["secure"]) is secure
+    assert json.loads(response.body) == {"expires_in": SESSION_TTL_SECONDS}
+
+
+async def test_session_view_extends_the_callers_session():
+    """A refresh from the same user keeps the cookie's session."""
+    sessions = http.ScryptedSessions()
+    view = http.ScryptedSessionView(sessions)
+    session_id = sessions.issue("user", None)
+
+    response = await view.post(_session_request(cookies={SESSION_COOKIE: session_id}))
+
+    assert response.cookies[SESSION_COOKIE].value == session_id
+
+
+async def test_session_view_replaces_another_users_session():
+    """A browser switching Home Assistant users gets a session of its own."""
+    sessions = http.ScryptedSessions()
+    view = http.ScryptedSessionView(sessions)
+    theirs = sessions.issue("other", None)
+
+    response = await view.post(_session_request(cookies={SESSION_COOKIE: theirs}))
+
+    assert response.cookies[SESSION_COOKIE].value != theirs
+
+
+# ---------------------------------------------------------------------------
+# What reaches Scrypted
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "header_name", ["Authorization", "authorization", "AUTHORIZATION"]
+)
+def test_init_header_drops_home_assistant_authorization(mock_web_request, header_name):
+    """Home Assistant's bearer token is never forwarded to Scrypted."""
+    request = mock_web_request(headers={header_name: "Bearer ha-access-token"})
+
+    headers = http._init_header(request)
+
+    assert all(name.lower() != "authorization" for name in headers)
+
+
+async def test_handle_request_forwards_scrypted_auth_only(
+    hass, scrypted_view, mock_web_request
+):
+    """The upstream request carries the entry's token and none of the caller's auth."""
+    entry = _register_entry(hass)
+    request = _proxy_request(
+        mock_web_request,
+        headers={
+            "authorization": "Bearer ha-access-token",
+            hdrs.COOKIE: f"{SESSION_COOKIE}=abc; login_user_token=x; theme=dark",
+        },
+        query={"a": "1", "authSig": "signature"},
+    )
+    upstream = _FakeUpstreamResponse({hdrs.CONTENT_LENGTH: "2"}, body=b"{}")
+    scrypted_view._session.request = MagicMock(return_value=upstream)
+
+    await scrypted_view._handle_request(request, entry, API_PATH)
+
+    kwargs = scrypted_view._session.request.call_args.kwargs
+    headers = {name.lower(): value for name, value in kwargs["headers"].items()}
+    assert headers["authorization"] == f"Bearer {TOKEN}"
+    assert len([n for n in kwargs["headers"] if n.lower() == "authorization"]) == 1
+    assert headers["cookie"] == "theme=dark"
+    assert kwargs["params"] == [("a", "1")]
+
+
+@pytest.mark.parametrize(
+    "path", ["login", "login/", "LOGIN", "Login/", "/login", "//login//"]
+)
+async def test_handle_request_redacts_the_login_token(
+    hass, scrypted_view, mock_web_request, path
+):
+    """Scrypted's login response reaches the browser without the permanent token."""
+    entry = _register_entry(hass)
+    request = _proxy_request(mock_web_request)
+    upstream = _FakeUpstreamResponse(
+        {"X-Test": "1"},
+        body=json.dumps(
+            {"username": USERNAME, "token": TOKEN, "authorization": "Bearer x"}
+        ).encode(),
+    )
+    scrypted_view._session.request = MagicMock(return_value=upstream)
+
+    response = await scrypted_view._handle_request(request, entry, path)
+
+    assert json.loads(response.body) == {
+        "username": USERNAME,
+        "authorization": "Bearer x",
+    }
+    assert response.headers["X-Test"] == "1"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"not json", b"[1, 2]", b'{"username": "testuser"}', b'{"token": null}'],
+)
+def test_redact_login_body_passes_other_bodies_through(body):
+    """Bodies without a token to remove are returned untouched."""
+    assert http._redact_login_body(body) == body
+
+
+async def test_handle_request_only_redacts_json_login(
+    hass, scrypted_view, mock_web_request
+):
+    """A non-JSON login response, or another path's JSON, is passed through."""
+    entry = _register_entry(hass)
+    body = json.dumps({"token": TOKEN}).encode()
+    for path, content_type in (
+        ("login", "text/html"),
+        ("endpoint/login", "application/json"),
+    ):
+        upstream = _FakeUpstreamResponse(
+            {hdrs.CONTENT_LENGTH: str(len(body))}, body=body, content_type=content_type
+        )
+        scrypted_view._session.request = MagicMock(return_value=upstream)
+
+        response = await scrypted_view._handle_request(
+            _proxy_request(mock_web_request), entry, path
+        )
+
+        assert response.body == body
+
+
+async def test_proxy_needs_auth_through_the_server(hass, hass_client_no_auth):
+    """Through the real server: no auth, no session, no proxy, for any entry."""
+    entry = await setup_entry(hass)
+    client = await hass_client_no_auth()
+    for entry_id in (entry.entry_id, "not-an-entry"):
+        resp = await client.get(f"/api/{DOMAIN}/{entry_id}/endpoint/x")
+        assert resp.status == 401
+
+
+async def test_unknown_entry_logs_nothing(hass, hass_client, caplog):
+    """Through the real server: an unknown entry is a 404 and no error in the log."""
+    await setup_entry(hass)
+    client = await hass_client()
+    resp = await client.get(f"/api/{DOMAIN}/not-an-entry/endpoint/x")
+    assert resp.status == 404
+    assert not [r for r in caplog.records if r.levelname in ("ERROR", "CRITICAL")]
+
+
+async def test_session_cookie_opens_the_proxy_through_the_server(
+    hass, hass_client, hass_client_no_auth
+):
+    """Through the real server: a session cookie stands in for a bearer token.
+
+    One from an authenticated POST lets the browser's own requests through,
+    and a forged one does not.
+    """
+    entry = await setup_entry(hass)
+    client = await hass_client()
+    resp = await client.post(f"/api/{DOMAIN}_session")
+    assert resp.status == 200
+    assert await resp.json() == {"expires_in": SESSION_TTL_SECONDS}
+    morsel = resp.cookies[SESSION_COOKIE]
+    assert morsel["httponly"]
+    assert morsel["samesite"] == "Strict"
+    assert morsel["path"] == f"/api/{DOMAIN}/"
+
+    browser = await hass_client_no_auth()
+    url = f"/api/{DOMAIN}/{entry.entry_id}/endpoint/x"
+    with patch.object(
+        http.ScryptedView,
+        "_handle_request",
+        AsyncMock(return_value=web.Response(text="proxied")),
+    ) as handle_request:
+        ok = await browser.get(
+            url, headers={"Cookie": f"{SESSION_COOKIE}={morsel.value}"}
+        )
+        forged = await browser.get(url, headers={"Cookie": f"{SESSION_COOKIE}=forged"})
+
+    assert ok.status == 200
+    assert await ok.text() == "proxied"
+    assert forged.status == 401
+    handle_request.assert_awaited_once()
+
+
+async def test_session_view_needs_home_assistant_auth(hass, hass_client_no_auth):
+    """Through the real server: only a logged-in user can start a session."""
+    await setup_entry(hass)
+    client = await hass_client_no_auth()
+    resp = await client.post(f"/api/{DOMAIN}_session")
+    assert resp.status == 401
+    assert SESSION_COOKIE not in resp.cookies
