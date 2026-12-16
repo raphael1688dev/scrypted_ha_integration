@@ -385,10 +385,31 @@ async def test_handle_entrypoint_html(
     )
 
     assert _body_text(response) == (
-        f"scrypted /api/scrypted/{entry.entry_id}/ {ui} html-content"
+        f"scrypted /api/scrypted/{entry.entry_id.lower()}/ {ui} html-content"
     )
     assert response.headers["Content-Type"] == "text/html"
     assert response.headers["Cache-Control"] == "no-store, max-age=0"
+
+
+@pytest.mark.parametrize("spelling", [str.lower, str.upper])
+async def test_handle_matches_entry_ids_case_insensitively(
+    hass, scrypted_view, mock_web_request, spelling
+):
+    """Regression: entry IDs are uppercase ULIDs; proxy URLs are lowercase.
+
+    Older URLs spell the ID in capitals, so both must reach the entry, and
+    the page always names the lowercase form.
+    """
+    entry = _register_entry(hass)
+    assert entry.entry_id == entry.entry_id.upper()
+
+    response = await scrypted_view._handle(
+        mock_web_request(), spelling(entry.entry_id), ENTRYPOINT_HTML_FILENAME
+    )
+
+    assert _body_text(response) == (
+        f"scrypted /api/scrypted/{entry.entry_id.lower()}/ core html-content"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1146,7 +1167,7 @@ async def test_session_cookie_opens_the_proxy_through_the_server(
     assert morsel["path"] == f"/api/{DOMAIN}/"
 
     browser = await hass_client_no_auth()
-    url = f"/api/{DOMAIN}/{entry.entry_id}/endpoint/x"
+    url = f"/api/{DOMAIN}/{entry.entry_id.lower()}/endpoint/x"
     with patch.object(
         http.ScryptedView,
         "_handle_request",

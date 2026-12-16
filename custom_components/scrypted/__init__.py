@@ -61,6 +61,7 @@ from .http import (
     ScryptedSessions,
     ScryptedSessionView,
     ScryptedView,
+    proxy_entry_id,
     retrieve_token,
 )
 from .hub import ScryptedClient
@@ -104,6 +105,12 @@ _LEGACY_CARD_RESOURCE_URL = re.compile(
     rf"^/api/{DOMAIN}/(?P<token>[^/]+)"
     r"/endpoint/@scrypted/nvr/assets/web-components\.(?P<ext>js|css)$"
 )
+# The NVR cards module under any spelling of an entry ID. 1.0.7 registered it
+# under the uppercase ID, which the NVR UI turns into a panel path that does
+# not exist.
+_CARD_RESOURCE_URL = re.compile(
+    rf"^/api/{DOMAIN}/(?P<entry_id>[^/]+)/{re.escape(CARDS_JS_FILENAME)}$"
+)
 _OPTION_DEFAULTS = {
     # The sidebar panel's title and icon; entries before 1.0.2 kept them in data.
     CONF_NAME: DEFAULT_NAME,
@@ -119,9 +126,11 @@ def _get_card_resource_definitions(entry_id: str) -> list[tuple[str, str]]:
     """Return the Lovelace resources that power the Scrypted NVR cards.
 
     One module: it loads the cards' script and stylesheet once the browser
-    holds a proxy session (see nvr-cards.js).
+    holds a proxy session (see nvr-cards.js). The URL uses the lowercased
+    entry ID, like every browser-facing proxy URL; the Scrypted NVR UI
+    derives the panel path from it.
     """
-    return [("module", f"/api/{DOMAIN}/{entry_id}/{CARDS_JS_FILENAME}")]
+    return [("module", f"/api/{DOMAIN}/{proxy_entry_id(entry_id)}/{CARDS_JS_FILENAME}")]
 
 
 def _format_yaml_resources(entry_id: str) -> str:
@@ -135,10 +144,12 @@ def _format_yaml_resources(entry_id: str) -> str:
 async def _async_migrate_legacy_card_resources(
     hass: HomeAssistant, config_entry: ConfigEntry, token: str
 ) -> None:
-    """Move this entry's NVR cards off the URLs that held its Scrypted token.
+    """Move this entry's NVR cards to their current URL.
 
-    Runs for every entry, registering resources or not: a hand-registered copy
-    holds the token just the same. The script becomes the cards module and the
+    That covers the URLs that held its Scrypted token and the cards module
+    under the uppercase entry ID that 1.0.7 registered. Runs for every entry,
+    registering resources or not: a hand-registered copy needs moving just
+    the same. A token URL's script becomes the cards module and its
     stylesheet goes, as the module loads it.
     """
     lovelace_data = hass.data.get(LL_DOMAIN)
@@ -149,15 +160,32 @@ async def _async_migrate_legacy_card_resources(
     )
     # Loads a storage collection on first use; YAML collections are static.
     await resources.async_get_info()
+    ((resource_type, url),) = _get_card_resource_definitions(config_entry.entry_id)
     legacy = [
         (item, match["ext"])
         for item in resources.async_items()
         if (match := _LEGACY_CARD_RESOURCE_URL.match(item[CONF_URL]))
         and match["token"] == token
     ]
-    if not legacy:
+    capitalized = [
+        (item, "js")
+        for item in resources.async_items()
+        if (match := _CARD_RESOURCE_URL.match(item[CONF_URL]))
+        and item[CONF_URL] != url
+        and proxy_entry_id(match["entry_id"]) == proxy_entry_id(config_entry.entry_id)
+    ]
+    if not legacy and not capitalized:
         return
     if isinstance(resources, ResourceYAMLCollection):
+        if not legacy:
+            _LOGGER.warning(
+                "The Scrypted card resource in your Lovelace YAML for %s uses "
+                "the entry ID in capitals, which breaks the NVR panel link. "
+                "Replace it with:\n%s",
+                config_entry.title,
+                _format_yaml_resources(config_entry.entry_id),
+            )
+            return
         _LOGGER.warning(
             "The Scrypted card resources in your Lovelace YAML include the "
             "Scrypted login token for %s, which is no longer used. Replace "
@@ -167,9 +195,8 @@ async def _async_migrate_legacy_card_resources(
             _format_yaml_resources(config_entry.entry_id),
         )
         return
-    ((resource_type, url),) = _get_card_resource_definitions(config_entry.entry_id)
     present = any(item[CONF_URL] == url for item in resources.async_items())
-    for item, ext in legacy:
+    for item, ext in capitalized + legacy:
         if ext == "js" and not present:
             await resources.async_update_item(
                 item[CONF_ID], {CONF_RESOURCE_TYPE_WS: resource_type, CONF_URL: url}
@@ -178,8 +205,7 @@ async def _async_migrate_legacy_card_resources(
         else:
             await resources.async_delete_item(item[CONF_ID])
     _LOGGER.info(
-        "Moved the Scrypted card resources for %s off their token URLs",
-        config_entry.title,
+        "Moved the Scrypted card resources for %s to %s", config_entry.title, url
     )
 
 
@@ -445,7 +471,9 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         # safe-area insets too. Without this HA also pads the panel container
         # and the two disagree, pushing the bottom of the iframe off-screen.
         "handle_safe_area": True,
-        "module_url": f"/api/{DOMAIN}/{config_entry.entry_id}/entrypoint.js",
+        "module_url": (
+            f"/api/{DOMAIN}/{proxy_entry_id(config_entry.entry_id)}/entrypoint.js"
+        ),
     }
 
     panel_conf = {
@@ -453,7 +481,9 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         "version": "1.0.0",
         # Every entry shares one panel element, so the element reads which
         # entry's page to show from here rather than from its own source.
-        "iframe_url": f"/api/{DOMAIN}/{config_entry.entry_id}/entrypoint.html",
+        "iframe_url": (
+            f"/api/{DOMAIN}/{proxy_entry_id(config_entry.entry_id)}/entrypoint.html"
+        ),
     }
 
     async_register_built_in_panel(
@@ -472,7 +502,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
 
 def _panel_url_path(config_entry: ConfigEntry) -> str:
     """Return the panel's address; browser history keeps it, so no token."""
-    return f"{DOMAIN}_{config_entry.entry_id.lower()}"
+    return f"{DOMAIN}_{proxy_entry_id(config_entry.entry_id)}"
 
 
 @callback

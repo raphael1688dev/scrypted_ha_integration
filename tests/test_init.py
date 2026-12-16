@@ -161,7 +161,7 @@ async def test_migrate_legacy_resources_moves_the_script_and_drops_the_css(hass)
     urls = [item[CONF_URL] for item in resources.async_items()]
     # Another entry's copy is that entry's to move.
     assert urls == [
-        f"/api/scrypted/{entry.entry_id}/nvr-cards.js",
+        f"/api/scrypted/{entry.entry_id.lower()}/nvr-cards.js",
         f"{LEGACY_BASE.format('other')}.js",
         f"{LEGACY_BASE.format('other')}.css",
     ]
@@ -172,7 +172,7 @@ async def test_migrate_legacy_resources_next_to_the_new_module(hass):
     """With the module already registered, the token URLs just go."""
     entry = _token_entry(hass)
     resources = FakeStorageResources(
-        [{CONF_ID: 9, CONF_URL: f"/api/scrypted/{entry.entry_id}/nvr-cards.js"}]
+        [{CONF_ID: 9, CONF_URL: f"/api/scrypted/{entry.entry_id.lower()}/nvr-cards.js"}]
         + _legacy_resources("tok")
     )
     hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
@@ -192,7 +192,7 @@ async def test_migrate_legacy_resources_in_yaml_warns_without_the_token(hass, ca
 
     await scrypted._async_migrate_legacy_card_resources(hass, entry, "secret-token")
 
-    assert f"/api/scrypted/{entry.entry_id}/nvr-cards.js" in caplog.text
+    assert f"/api/scrypted/{entry.entry_id.lower()}/nvr-cards.js" in caplog.text
     assert "change that Scrypted user's password" in caplog.text
     assert "secret-token" not in caplog.text
 
@@ -214,6 +214,69 @@ async def test_migrate_legacy_resources_without_any_is_a_noop(hass, caplog, love
     await scrypted._async_migrate_legacy_card_resources(hass, entry, "tok")
 
     assert "Moved the Scrypted card resources" not in caplog.text
+
+
+def test_get_card_resource_definitions_lowercases_entry_id():
+    """Regression: the NVR UI derives the lowercase panel path from this URL."""
+    entry = MockConfigEntry(domain=DOMAIN)
+    assert entry.entry_id == entry.entry_id.upper()
+    assert scrypted._get_card_resource_definitions(entry.entry_id) == [
+        ("module", f"/api/scrypted/{entry.entry_id.lower()}/nvr-cards.js")
+    ]
+
+
+async def test_migrate_moves_a_capitalized_entry_url(hass):
+    """1.0.7 registered the module under the uppercase entry ID; it moves."""
+    entry = _token_entry(hass)
+    resources = FakeStorageResources(
+        [
+            {CONF_ID: 1, CONF_URL: f"/api/scrypted/{entry.entry_id}/nvr-cards.js"},
+            # Another entry's copy stays as it is.
+            {CONF_ID: 2, CONF_URL: "/api/scrypted/OTHER/nvr-cards.js"},
+        ]
+    )
+    hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
+
+    await scrypted._async_migrate_legacy_card_resources(hass, entry, "tok")
+
+    assert not resources.deleted
+    assert [item[CONF_URL] for item in resources.async_items()] == [
+        f"/api/scrypted/{entry.entry_id.lower()}/nvr-cards.js",
+        "/api/scrypted/OTHER/nvr-cards.js",
+    ]
+
+
+async def test_migrate_drops_a_capitalized_copy_next_to_the_lowercase_one(hass):
+    """With the lowercase module present, the capitalized copy just goes."""
+    entry = _token_entry(hass)
+    lower = f"/api/scrypted/{entry.entry_id.lower()}/nvr-cards.js"
+    resources = FakeStorageResources(
+        [
+            {CONF_ID: 1, CONF_URL: lower},
+            {CONF_ID: 2, CONF_URL: f"/api/scrypted/{entry.entry_id}/nvr-cards.js"},
+        ]
+    )
+    hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
+
+    await scrypted._async_migrate_legacy_card_resources(hass, entry, "tok")
+
+    assert resources.deleted == [2]
+    assert [item[CONF_URL] for item in resources.async_items()] == [lower]
+
+
+async def test_migrate_capitalized_yaml_resource_warns(hass, caplog):
+    """YAML can't be edited: the log names the lowercase URL to use instead."""
+    entry = _token_entry(hass)
+    hass.data[LL_DOMAIN] = SimpleNamespace(
+        resources=FakeYAMLResources(
+            [{CONF_ID: 1, CONF_URL: f"/api/scrypted/{entry.entry_id}/nvr-cards.js"}]
+        )
+    )
+
+    await scrypted._async_migrate_legacy_card_resources(hass, entry, "tok")
+
+    assert "uses the entry ID in capitals" in caplog.text
+    assert f"/api/scrypted/{entry.entry_id.lower()}/nvr-cards.js" in caplog.text
 
 
 async def test_setup_entry_migrates_legacy_resources(
@@ -241,7 +304,7 @@ async def test_setup_entry_migrates_legacy_resources(
     assert await scrypted.async_setup_entry(hass, entry)
 
     assert [item[CONF_URL] for item in resources.async_items()] == [
-        f"/api/scrypted/{entry.entry_id}/nvr-cards.js"
+        f"/api/scrypted/{entry.entry_id.lower()}/nvr-cards.js"
     ]
     assert "Moved the Scrypted card resources for Scrypted" in caplog.text
 
@@ -1130,10 +1193,13 @@ async def test_panel_config_names_its_own_entry(
     # All entries share the ha-panel-scrypted element, which reads this to
     # decide which entry's Scrypted page to show.
     config = mock_register_built_in_panel.captured_kwargs["config"]
-    assert config["iframe_url"] == f"/api/{DOMAIN}/{entry.entry_id}/entrypoint.html"
+    assert (
+        config["iframe_url"]
+        == f"/api/{DOMAIN}/{entry.entry_id.lower()}/entrypoint.html"
+    )
     assert (
         config["_panel_custom"]["module_url"]
-        == f"/api/{DOMAIN}/{entry.entry_id}/entrypoint.js"
+        == f"/api/{DOMAIN}/{entry.entry_id.lower()}/entrypoint.js"
     )
     # The Scrypted token appears nowhere a browser can see it.
     kwargs = mock_register_built_in_panel.captured_kwargs

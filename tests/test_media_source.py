@@ -96,7 +96,7 @@ async def test_browse_day_lists_clips_with_one_rpc(hass, fake_sdk):
     # Keyed by entry, not token, and signed: <img> requests carry no HA auth.
     thumbnail = URL(clip.thumbnail)
     assert thumbnail.path == (
-        f"/api/scrypted/{entry.entry_id}/endpoint/@scrypted/nvr/public/clip1.jpg"
+        f"/api/scrypted/{entry.entry_id.lower()}/endpoint/@scrypted/nvr/public/clip1.jpg"
     )
     assert set(thumbnail.query) == {SIGN_QUERY_PARAM}
 
@@ -126,7 +126,7 @@ async def test_resolve_clip_with_resources(hass, fake_sdk):
     )
     # Home Assistant signs a resolved relative URL before handing it out.
     assert play.url == (
-        f"/api/scrypted/{entry.entry_id}/endpoint/@scrypted/nvr/public/clip1.mp4"
+        f"/api/scrypted/{entry.entry_id.lower()}/endpoint/@scrypted/nvr/public/clip1.mp4"
     )
     assert play.mime_type == "video/mp4"
 
