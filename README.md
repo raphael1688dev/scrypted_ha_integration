@@ -198,6 +198,13 @@ Copies of the old token may still sit in backups, logs and browser history, so:
   `/scrypted_<entry id>`.
 - If your dashboard resources are managed in YAML, the log names the URL to
   replace the two old `web-components` entries with.
+- **Hard-refresh** every Home Assistant page afterwards (Cmd+Shift+R on Mac,
+  Ctrl+Shift+R on Windows and Linux), and in the companion apps reset the
+  frontend cache (**Settings** > **Companion app** > **Debugging** >
+  **Reset frontend cache**) or close and reopen the app, wall tablets
+  included. A plain reload can keep running the old camera card from the
+  browser cache. That card doesn't open the proxy session, so every request
+  it makes gets **401** until the new card loads.
 
 ## Development
 
