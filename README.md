@@ -173,7 +173,9 @@ login replies.
   panel, the cards, media thumbnails) can't send Home Assistant's bearer
   token, so the integration's scripts first ask Home Assistant for a
   short-lived session cookie (HttpOnly, 15 minutes, renewed while the page is
-  open). Media URLs are signed by Home Assistant instead.
+  open). Restarting Home Assistant ends every session; open pages get a new
+  one as soon as their connection to Home Assistant is back. Media URLs are
+  signed by Home Assistant instead.
 - Every Home Assistant user, administrator or not, can open the sidebar panel
   and so act as the configured Scrypted account. The panel stays open to all
   users because the camera card finds Scrypted through it, including on
