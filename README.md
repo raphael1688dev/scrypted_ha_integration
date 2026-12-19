@@ -108,7 +108,7 @@ a dashboard card that plays a Scrypted camera over WebRTC, with talkback and
 fullscreen. It needs no Scrypted NVR subscription and no separate install: the
 card is loaded on every dashboard as soon as the integration is set up.
 
-The bundled card is version 0.5.11.
+The bundled card is version 0.6.1.
 
 The card is a fork of
 [digaus/scrypted-camera-card](https://github.com/digaus/scrypted-camera-card)

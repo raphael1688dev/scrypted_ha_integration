@@ -31,8 +31,8 @@ from .const import DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 # Rewritten by scripts/update_card.py; do not edit by hand.
-CARD_VERSION = "0.5.11"
-CARD_SHA256 = "8d6e9fd13906208e3e6d92f5eb4036608a781156d8d8fbb69d0edc0048e774e2"
+CARD_VERSION = "0.6.1"
+CARD_SHA256 = "428bf587a49d007627df1a1fbea3f864cef75225f41689e2688814e7ab0e23a0"
 
 CARD_FILENAME = "scrypted-camera-card.js"
 CARD_PATH = Path(__file__).parent / "frontend" / CARD_FILENAME
