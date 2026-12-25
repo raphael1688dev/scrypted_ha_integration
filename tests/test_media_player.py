@@ -1,12 +1,16 @@
 """Tests for scrypted intercom media players."""
 
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pytest_homeassistant.common import async_fire_time_changed
 
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
 
+from custom_components.scrypted.media_player import PLAYING_TIMEOUT
 from tests.conftest import setup_entry
 
 
@@ -100,3 +104,63 @@ async def test_browse_media_delegates_to_media_source(hass, fake_sdk):
         result = await entity.async_browse_media(None, None)
     assert result is sentinel
     browse.assert_awaited()
+
+
+PLAY = {
+    "entity_id": "media_player.doorbell_speaker",
+    "media_content_type": "music",
+    "media_content_id": "http://example/announcement.mp3",
+}
+
+
+async def test_playing_state_returns_to_idle_by_itself(hass, fake_sdk):
+    """Scrypted reports no end of playback, so the state times out to idle."""
+    await setup_entry(hass)
+    await hass.services.async_call("media_player", "play_media", PLAY, blocking=True)
+    assert hass.states.get("media_player.doorbell_speaker").state == "playing"
+
+    # Playing again starts the timeout over rather than stacking a second one.
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=PLAYING_TIMEOUT - 5)
+    )
+    await hass.async_block_till_done()
+    await hass.services.async_call("media_player", "play_media", PLAY, blocking=True)
+    component = hass.data["media_player"]
+    entity = component.get_entity("media_player.doorbell_speaker")
+    assert entity._cancel_idle is not None
+
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=2 * PLAYING_TIMEOUT + 1)
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get("media_player.doorbell_speaker").state == "idle"
+    assert entity._cancel_idle is None
+
+
+@pytest.mark.parametrize("failing", ["createMediaObjectFromUrl", "startIntercom"])
+async def test_play_media_failure_is_a_service_error(hass, fake_sdk, failing):
+    """An RPC failure surfaces as a HomeAssistantError and the state stays idle."""
+    await setup_entry(hass)
+    device = fake_sdk.systemManager.getDeviceById("bell1")
+    if failing == "startIntercom":
+        device.startIntercom.side_effect = RuntimeError("busy")
+    else:
+        fake_sdk.mediaManager.createMediaObjectFromUrl.side_effect = RuntimeError("no")
+    with pytest.raises(HomeAssistantError, match=failing):
+        await hass.services.async_call(
+            "media_player", "play_media", PLAY, blocking=True
+        )
+    assert hass.states.get("media_player.doorbell_speaker").state == "idle"
+
+
+async def test_interface_added_later_creates_the_entity(hass, fake_sdk):
+    """A device that gains an interface after setup gets the entity for it."""
+    await setup_entry(hass)
+    assert hass.states.get("media_player.porch_front_door_cam_speaker") is None
+    manager = fake_sdk.systemManager
+    interfaces = manager.systemState["cam1"]["interfaces"]["value"]
+    manager.set_property("cam1", "interfaces", [*interfaces, "Intercom"])
+    await hass.async_block_till_done()
+    assert hass.states.get("media_player.porch_front_door_cam_speaker") is not None
+    # Discovery ran again for every platform without duplicating anything.
+    assert hass.states.get("camera.porch_front_door_cam") is not None

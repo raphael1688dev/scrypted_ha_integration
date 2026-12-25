@@ -70,9 +70,10 @@ async def async_connect_sdk(
             login_session=async_get_clientsession(hass, verify_ssl=False),
             transport=transport,
         )
-    except ScryptedConnectionError:
+    except BaseException:
         # connect_scrypted_client only closes the transport once it reaches
         # the engine.io phase; a login failure would leak our pre-built
-        # transport's session and send task. close() is idempotent.
+        # transport's session and send task. So would a cancellation (a
+        # reload while reconnecting) or any other error. close() is idempotent.
         await transport.close()
         raise

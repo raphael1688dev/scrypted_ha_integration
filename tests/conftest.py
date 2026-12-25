@@ -253,7 +253,7 @@ def mock_panel_lifecycle(mock_unregister_lovelace_resource, mock_forward_entry_s
             raise ValueError(f"Overwriting panel {panel_path}")
         registered_panels.append(panel_path)
 
-    def remove_panel(hass, panel_name):
+    def remove_panel(hass, panel_name, **kwargs):
         if panel_name in registered_panels:
             registered_panels.remove(panel_name)
         removed_panels.append(panel_name)

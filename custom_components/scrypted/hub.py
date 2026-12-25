@@ -35,6 +35,10 @@ _LOGGER = logging.getLogger(__name__)
 RECONNECT_INITIAL_DELAY = 5
 RECONNECT_MAX_DELAY = 300
 
+# Device properties that decide which entities a device gets (see
+# entity.exposed_device). A change to one runs discovery for the device again.
+DISCOVERY_PROPERTIES = frozenset({"interfaces", "type", "pluginId"})
+
 
 class ScryptedClient:
     """Owns the SDK connection for a config entry and fans out events."""
@@ -47,6 +51,7 @@ class ScryptedClient:
         self.transport: EioRpcTransport | None = None
         self.connected = False
         self._known_ids: set[str] = set()
+        self._connected_before = False
         self._closing = False
         self._reconnect_task: asyncio.Task | None = None
         # Entities holding each device's shared ObjectDetector subscription,
@@ -84,11 +89,22 @@ class ScryptedClient:
         def on_disconnect(*args):
             self._handle_disconnect()
 
-        self._known_ids = set(self.device_ids)
+        # Devices added to scrypted while the connection was down send no
+        # event of their own afterwards, so a reconnect announces them here.
+        # The first connect has nothing to announce: the platforms sweep the
+        # whole system state when they are set up.
+        device_ids = set(self.device_ids)
+        added = device_ids - self._known_ids if self._connected_before else set()
+        self._known_ids = device_ids
+        self._connected_before = True
         self.connected = True
         async_dispatcher_send(
             self.hass, SIGNAL_CONNECTION.format(self.entry.entry_id), True
         )
+        for device_id in sorted(added):
+            async_dispatcher_send(
+                self.hass, SIGNAL_NEW_DEVICE.format(self.entry.entry_id), device_id
+            )
 
     async def async_disconnect(self) -> None:
         """Shut down for good (entry unload)."""
@@ -105,7 +121,15 @@ class ScryptedClient:
     @callback
     def _on_system_event(self, device_id: str, event_details: dict, value: Any) -> None:
         """System listener: runs on the HA event loop (engine.io read task)."""
-        if device_id not in self._known_ids:
+        # A new device's first event can arrive before its type or interfaces
+        # are set, and a plugin can add an interface to a device later (a
+        # mixin providing MotionSensor or ObjectDetector). Either way the
+        # device may now produce entities it did not before, so discovery runs
+        # again; the platforms drop entities they already created.
+        if (
+            device_id not in self._known_ids
+            or event_details.get("property") in DISCOVERY_PROPERTIES
+        ):
             self._known_ids.add(device_id)
             async_dispatcher_send(
                 self.hass, SIGNAL_NEW_DEVICE.format(self.entry.entry_id), device_id

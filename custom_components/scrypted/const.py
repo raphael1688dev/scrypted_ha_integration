@@ -3,6 +3,9 @@
 DOMAIN = "scrypted"
 CONF_SCRYPTED_NVR = "scrypted_nvr"
 CONF_AUTO_REGISTER_RESOURCES = "auto_register_resources"
+# Entry data, not an option: the dashboard resource URLs this integration
+# registered itself, so it can tell them from hand-registered ones later.
+CONF_REGISTERED_RESOURCES = "registered_resources"
 DEFAULT_SCRYPTED_PORT = "10443"
 
 # Sidebar panel title and icon for a new entry; both live in the options.

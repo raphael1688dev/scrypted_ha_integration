@@ -1,10 +1,11 @@
 """The Scrypted integration."""
 
+from collections.abc import Collection
 from dataclasses import dataclass
 import logging
 import re
 
-from aiohttp import ClientConnectorError, ClientResponseError
+from aiohttp import ClientError, ClientResponseError
 from scrypted_sdk import ScryptedConnectionError
 
 from homeassistant.components.frontend import (
@@ -49,6 +50,7 @@ from .const import (
     CONF_AUTO_REGISTER_RESOURCES,
     CONF_DEVICE_TYPES,
     CONF_ENABLE_ENTITIES,
+    CONF_REGISTERED_RESOURCES,
     CONF_SCRYPTED_NVR,
     DEFAULT_DEVICE_TYPES,
     DEFAULT_ICON,
@@ -57,6 +59,7 @@ from .const import (
 )
 from .entity import exposed_device
 from .http import (
+    InvalidAuth,
     InvalidHost,
     ScryptedSessions,
     ScryptedSessionView,
@@ -238,12 +241,19 @@ async def _async_remove_token_sensor(
     entity_registry.async_remove(entity_id)
 
 
-async def _async_register_lovelace_resource(hass: HomeAssistant, entry_id: str) -> None:
+async def _async_register_lovelace_resource(
+    hass: HomeAssistant, entry_id: str, owned: Collection[str] = ()
+) -> None:
     """Register the Lovelace resources used by the custom cards.
 
     We inspect the current Lovelace storage collection and only create entries for URLs
     that are missing. When an entry is auto-created we remember which URLs belong to the
     config entry so a later unload can tear down exactly the resources the integration added.
+
+    owned holds the URLs this integration created in an earlier run (kept in
+    the entry by _async_remember_resources): a resource found under one of
+    them is still the integration's to remove, where any other existing one
+    was registered by hand and is left alone.
     """
     lovelace_data = hass.data.get(LL_DOMAIN)
     if not lovelace_data or not lovelace_data.resources:
@@ -289,6 +299,10 @@ async def _async_register_lovelace_resource(hass: HomeAssistant, entry_id: str) 
                 entry_id,
             )
         else:
+            if resource_url in owned and not isinstance(
+                resources, ResourceYAMLCollection
+            ):
+                entry_tracker.add(resource_url)
             _LOGGER.debug(
                 "Scrypted Lovelace resource already registered with resource ID %s",
                 resource_id,
@@ -298,6 +312,43 @@ async def _async_register_lovelace_resource(hass: HomeAssistant, entry_id: str) 
         tracker.pop(entry_id, None)
     if not tracker:
         hass.data.pop(_RESOURCE_TRACKER, None)
+
+
+@callback
+def _async_remember_resources(
+    hass: HomeAssistant, config_entry: ConfigEntry, forget: bool = False
+) -> None:
+    """Keep the URLs this integration registered in the entry.
+
+    The tracker in hass.data does not outlive a restart. Without this record
+    a resource found already registered after one could not be told from a
+    hand-registered copy, and would stay behind when the option is turned off
+    or the entry is removed.
+    """
+    tracked = (
+        set()
+        if forget
+        else hass.data.get(_RESOURCE_TRACKER, {}).get(config_entry.entry_id, set())
+    )
+    if sorted(tracked) == list(config_entry.data.get(CONF_REGISTERED_RESOURCES, ())):
+        return
+    data = dict(config_entry.data)
+    if tracked:
+        data[CONF_REGISTERED_RESOURCES] = sorted(tracked)
+    else:
+        data.pop(CONF_REGISTERED_RESOURCES, None)
+    hass.config_entries.async_update_entry(config_entry, data=data)
+
+
+async def _async_remove_owned_resources(
+    hass: HomeAssistant, config_entry: ConfigEntry
+) -> None:
+    """Remove the resources the entry records as registered by the integration."""
+    owned = config_entry.data.get(CONF_REGISTERED_RESOURCES, ())
+    if not owned:
+        return
+    hass.data.setdefault(_RESOURCE_TRACKER, {})[config_entry.entry_id] = set(owned)
+    await _async_unregister_lovelace_resource(hass, config_entry.entry_id)
 
 
 async def _async_unregister_lovelace_resource(
@@ -405,27 +456,33 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
     session = async_get_clientsession(hass, verify_ssl=False)
     try:
         token = await retrieve_token(config_entry.data, session)
-    except ClientConnectorError as err:
-        raise ConfigEntryNotReady(
-            "ClientConnectorError. Is the Scrypted host down? Retrying."
-        ) from err
-    except ClientResponseError as err:
-        if err.status not in (401, 403):
-            raise
-        raise ConfigEntryAuthFailed(
-            f"Scrypted authentication failed (HTTP {err.status})"
-        ) from err
     except InvalidHost as err:
         # Only reconfiguring the host can fix this; reauth keeps the host.
         raise ConfigEntryError(str(err)) from err
-    except ValueError as err:
+    except InvalidAuth as err:
         # Scrypted answers a rejected login with 200 and no token.
         raise ConfigEntryAuthFailed(str(err)) from err
+    except ClientResponseError as err:
+        if err.status in (401, 403):
+            raise ConfigEntryAuthFailed(
+                f"Scrypted authentication failed (HTTP {err.status})"
+            ) from err
+        # A server that is still starting, or a proxy in front of it, answers
+        # with something other than the login reply. Retried, not reauth.
+        raise ConfigEntryNotReady(
+            f"Scrypted answered the login with HTTP {err.status}"
+        ) from err
+    except (ClientError, TimeoutError, ValueError) as err:
+        # Unreachable, too slow, a dropped connection, or a reply that is not
+        # JSON: none of these is about the credentials, and none is permanent.
+        raise ConfigEntryNotReady(
+            f"Could not log in to Scrypted ({type(err).__name__}). "
+            "Is the Scrypted host down? Retrying."
+        ) from err
     if not token:
         raise ConfigEntryAuthFailed("Scrypted returned an empty token")
 
     client: ScryptedClient | None = None
-    hub_device_id: str | None = None
     if config_entry.options.get(CONF_ENABLE_ENTITIES, True):
         client = ScryptedClient(hass, config_entry)
         try:
@@ -437,6 +494,39 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
                 f"Scrypted engine.io connect failed: {err}"
             ) from err
 
+    try:
+        return await _async_finish_setup(hass, config_entry, token, client)
+    except BaseException:
+        # Home Assistant never unloads an entry whose setup failed, so what
+        # setup started has to be undone here: a client left connected would
+        # keep its reconnect loop and dispatch next to its successor's.
+        await _async_abort_setup(hass, config_entry, client)
+        raise
+
+
+async def _async_abort_setup(
+    hass: HomeAssistant, config_entry: ConfigEntry, client: ScryptedClient | None
+) -> None:
+    """Undo a setup that failed after the client connected."""
+    if client is not None:
+        await client.async_disconnect()
+    entries = hass.data.get(DOMAIN, {})
+    if entries.pop(config_entry.entry_id, None) is not None:
+        # Published, so the panel may be registered too.
+        async_remove_panel(hass, _panel_url_path(config_entry), warn_if_unknown=False)
+    if not entries:
+        hass.data.pop(DOMAIN, None)
+
+
+async def _async_finish_setup(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    token: str,
+    client: ScryptedClient | None,
+) -> bool:
+    """Set up everything that follows the login and the SDK connection."""
+    hub_device_id: str | None = None
+    if client is not None:
         device_registry = dr.async_get(hass)
         hub_device = device_registry.async_get_or_create(
             config_entry_id=config_entry.entry_id,
@@ -448,9 +538,10 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         hub_device_id = hub_device.id
         _async_prune_devices(hass, config_entry, client)
 
-    # Published only once setup can no longer fail: the proxy view resolves
-    # entries through this mapping, and a failed setup never reaches
-    # async_unload_entry to clean it up again.
+    # Published only once the login and the connection are done: the proxy
+    # view resolves entries through this mapping. A failure from here on is
+    # undone by _async_abort_setup, as a failed setup never reaches
+    # async_unload_entry.
     hass.data.setdefault(DOMAIN, {})[config_entry.entry_id] = config_entry
     config_entry.runtime_data = ScryptedRuntimeData(
         token=token, client=client, hub_device_id=hub_device_id
@@ -458,8 +549,15 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
 
     await _async_remove_token_sensor(hass, config_entry)
     await _async_migrate_legacy_card_resources(hass, config_entry, token)
+    owned = config_entry.data.get(CONF_REGISTERED_RESOURCES, ())
     if config_entry.options.get(CONF_AUTO_REGISTER_RESOURCES):
-        await _async_register_lovelace_resource(hass, config_entry.entry_id)
+        await _async_register_lovelace_resource(hass, config_entry.entry_id, owned)
+        _async_remember_resources(hass, config_entry)
+    elif owned:
+        # The option was turned off while the resources this integration
+        # added were still registered.
+        await _async_remove_owned_resources(hass, config_entry)
+        _async_remember_resources(hass, config_entry, forget=True)
     # On every (re)load: a separately installed card takes precedence.
     await async_sync_card(hass)
 
@@ -560,6 +658,15 @@ async def async_remove_config_entry_device(
             # it reappear on the next event or reload.
             return False
     return True
+
+
+async def async_remove_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
+    """Remove the dashboard resources the integration added for this entry.
+
+    Unloading already removes them for a loaded entry. This covers an entry
+    removed while it was not loaded, such as one whose setup kept failing.
+    """
+    await _async_remove_owned_resources(hass, config_entry)
 
 
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:

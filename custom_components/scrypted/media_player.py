@@ -8,6 +8,7 @@ camera or doorbell speaker.
 
 from __future__ import annotations
 
+from datetime import datetime
 import logging
 from typing import Any
 
@@ -23,10 +24,11 @@ from homeassistant.components.media_player import (
     async_process_play_media_url,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 
 from .const import DOMAIN
 from .entity import ScryptedDeviceEntity, async_setup_scrypted_platform, device_matches
@@ -34,6 +36,12 @@ from .entity import ScryptedDeviceEntity, async_setup_scrypted_platform, device_
 _LOGGER = logging.getLogger(__name__)
 
 SPEAKER_DESCRIPTION = EntityDescription(key="speaker", translation_key="speaker")
+
+# scrypted starts an intercom and reports nothing when the audio ends, and the
+# length of what was sent is not known here. The speaker therefore shows as
+# playing for this many seconds, enough for an announcement, rather than until
+# someone calls media_stop.
+PLAYING_TIMEOUT = 30
 
 
 # State is pushed by scrypted and commands are independent RPC calls.
@@ -69,6 +77,28 @@ class ScryptedIntercom(ScryptedDeviceEntity, MediaPlayerEntity):
         | MediaPlayerEntityFeature.BROWSE_MEDIA
     )
     _attr_state = MediaPlayerState.IDLE
+    _cancel_idle: CALLBACK_TYPE | None = None
+
+    # Declared here as well: Home Assistant only treats async_added_to_hass as
+    # entity_id-change safe when the overriding class carries the hook itself.
+    async_entity_id_changed = ScryptedDeviceEntity.async_entity_id_changed
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to updates; drop the playing timer with the entity."""
+        await super().async_added_to_hass()
+        self.async_on_remove(self._async_cancel_idle)
+
+    @callback
+    def _async_cancel_idle(self) -> None:
+        if self._cancel_idle:
+            self._cancel_idle()
+            self._cancel_idle = None
+
+    @callback
+    def _async_set_idle(self, _now: datetime | None = None) -> None:
+        self._async_cancel_idle()
+        self._attr_state = MediaPlayerState.IDLE
+        self.async_write_ha_state()
 
     async def async_play_media(
         self,
@@ -92,20 +122,33 @@ class ScryptedIntercom(ScryptedDeviceEntity, MediaPlayerEntity):
             media_id = play_item.url
         # The scrypted server fetches the URL itself, so it must be absolute.
         media_id = async_process_play_media_url(self.hass, media_id)
-        media_object = await self.client.sdk.mediaManager.createMediaObjectFromUrl(
-            media_id
+        try:
+            media_object = await self.client.sdk.mediaManager.createMediaObjectFromUrl(
+                media_id
+            )
+        except Exception as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="command_failed",
+                translation_placeholders={
+                    "method": "createMediaObjectFromUrl",
+                    "entity": self.entity_id,
+                    "error": str(err),
+                },
+            ) from err
+        await self._async_device_command("startIntercom", media_object)
+        self._async_cancel_idle()
+        self._cancel_idle = async_call_later(
+            self.hass, PLAYING_TIMEOUT, self._async_set_idle
         )
-        await device.startIntercom(media_object)
         self._attr_state = MediaPlayerState.PLAYING
         self.async_write_ha_state()
 
     async def async_media_stop(self) -> None:
         """Stop intercom playback."""
-        device = self.device
-        if device is not None:
-            await device.stopIntercom()
-        self._attr_state = MediaPlayerState.IDLE
-        self.async_write_ha_state()
+        if self.device is not None:
+            await self._async_device_command("stopIntercom")
+        self._async_set_idle()
 
     async def async_browse_media(
         self, media_content_type: str | None = None, media_content_id: str | None = None

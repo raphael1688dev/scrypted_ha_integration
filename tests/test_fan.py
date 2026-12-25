@@ -138,3 +138,18 @@ async def test_fan_turn_on_remembers_speed_from_push_update(hass, fake_sdk):
         "fan", "turn_on", {"entity_id": "fan.attic_fan"}, blocking=True
     )
     device.setFan.assert_awaited_with({"speed": 3})
+
+
+async def test_fan_low_percentage_is_the_lowest_speed_not_off(hass, fake_sdk):
+    """A percentage below one speed step rounds up instead of turning the fan off."""
+    await setup_entry(hass, device_types=TYPES)
+    device = fake_sdk.systemManager.getDeviceById("fan1")
+    assert hass.states.get("fan.attic_fan").attributes["percentage_step"] == 25
+
+    await hass.services.async_call(
+        "fan",
+        "set_percentage",
+        {"entity_id": "fan.attic_fan", "percentage": 10},
+        blocking=True,
+    )
+    device.setFan.assert_awaited_with({"speed": 1})

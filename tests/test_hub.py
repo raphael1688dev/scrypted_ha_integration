@@ -211,3 +211,55 @@ async def test_detection_subscription_waits_for_sdk(hass, entry, fake_sdk):
     assert ("cam1", "ObjectDetector") in fake_sdk.systemManager.device_listeners
     release()
     await client.async_disconnect()
+
+
+async def test_reconnect_announces_devices_added_while_disconnected(
+    hass, entry, fake_sdk, mock_connect_sdk
+):
+    """A device added during an outage is announced once the client reconnects.
+
+    It sends no event of its own afterwards, so without this it would get no
+    entities until the entry is reloaded.
+    """
+    client = ScryptedClient(hass, entry)
+    new = []
+
+    @callback
+    def _record(device_id):
+        new.append(device_id)
+
+    async_dispatcher_connect(hass, SIGNAL_NEW_DEVICE.format(entry.entry_id), _record)
+    await client.async_connect()
+    # The first connect announces nothing: the platforms sweep every device.
+    assert new == []
+
+    with patch.object(hub_module, "RECONNECT_INITIAL_DELAY", 3600):
+        mock_connect_sdk.transport.handlers["disconnect"]()
+    fake_sdk.systemManager.systemState["new1"] = {
+        "name": {"value": "New Device"},
+        "type": {"value": "Camera"},
+        "interfaces": {"value": ["VideoCamera"]},
+    }
+    await client.async_connect()
+    assert new == ["new1"]
+    await client.async_disconnect()
+
+
+@pytest.mark.parametrize("prop", ["interfaces", "type", "pluginId"])
+async def test_descriptor_change_runs_discovery_again(hass, entry, fake_sdk, prop):
+    """A change to what decides a device's entities announces the device again."""
+    client = ScryptedClient(hass, entry)
+    await client.async_connect()
+    new = []
+
+    @callback
+    def _record(device_id):
+        new.append(device_id)
+
+    async_dispatcher_connect(hass, SIGNAL_NEW_DEVICE.format(entry.entry_id), _record)
+    fake_sdk.systemManager.set_property("cam1", "motionDetected", True)
+    assert new == []
+    value = fake_sdk.systemManager.systemState["cam1"].get(prop, {}).get("value")
+    fake_sdk.systemManager.set_property("cam1", prop, value)
+    assert new == ["cam1"]
+    await client.async_disconnect()

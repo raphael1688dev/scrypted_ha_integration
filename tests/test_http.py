@@ -725,6 +725,46 @@ async def test_handle_request_streams_large_responses(
     fake_stream.write.assert_any_await(b"chunk1")
     fake_stream.write.assert_any_await(b"chunk2")
     assert response == fake_stream
+    # The length still describes the body, so the reply is not sent chunked.
+    assert fake_stream.content_length == 5000000
+
+
+async def test_handle_request_drops_the_length_of_a_decompressed_stream(
+    hass, scrypted_view, mock_web_request
+):
+    """The upstream length of a compressed body does not fit what is forwarded."""
+    entry = _register_entry(hass)
+    request = _proxy_request(mock_web_request)
+    upstream = _FakeUpstreamResponse(
+        {hdrs.CONTENT_LENGTH: "5000000", hdrs.CONTENT_ENCODING: "gzip"},
+        chunks=(b"chunk1",),
+    )
+    scrypted_view._session.request = MagicMock(return_value=upstream)
+    fake_stream = SimpleNamespace(prepare=AsyncMock(), write=AsyncMock())
+
+    with patch(
+        "custom_components.scrypted.http.web.StreamResponse", return_value=fake_stream
+    ):
+        await scrypted_view._handle_request(request, entry, API_PATH)
+
+    assert not hasattr(fake_stream, "content_length")
+
+
+async def test_handle_websocket_refuses_when_upstream_is_down(
+    hass, scrypted_view, mock_web_request
+):
+    """A failed upstream connect is a 502, not an accepted and dropped socket."""
+    entry = _register_entry(hass)
+    request = mock_web_request(headers={}, query={})
+    scrypted_view._session.ws_connect = MagicMock(
+        side_effect=aiohttp.ClientConnectionError("down")
+    )
+    with (
+        patch("custom_components.scrypted.http.web.WebSocketResponse") as ws_response,
+        pytest.raises(aiohttp.ClientConnectionError),
+    ):
+        await scrypted_view._handle_websocket(request, entry, API_PATH)
+    ws_response.assert_not_called()
 
 
 @pytest.mark.parametrize(

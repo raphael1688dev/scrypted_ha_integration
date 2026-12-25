@@ -58,6 +58,10 @@ PUBLIC_FILENAMES = (
 )
 
 
+# How long the login may take before setup gives up and retries later.
+LOGIN_TIMEOUT = ClientTimeout(total=30)
+
+
 class InvalidHost(ValueError):
     """The configured host is not 'ip' or 'ip:port'."""
 
@@ -82,6 +86,9 @@ async def retrieve_token(data: dict[str, Any], session: aiohttp.ClientSession) -
         json={"username": username},
         raise_for_status=True,
         ssl=False,
+        # A host that accepts the connection and never answers would hold up
+        # setup for the session's default of five minutes.
+        timeout=LOGIN_TIMEOUT,
     )
     try:
         resp_json = await resp.json()
@@ -331,14 +338,6 @@ class ScryptedView(HomeAssistantView):
         else:
             req_protocols = ()
 
-        ws_server = web.WebSocketResponse(
-            protocols=req_protocols,
-            autoclose=False,
-            autoping=False,
-            max_msg_size=4194304 * 4,
-        )
-        await ws_server.prepare(request)
-
         # Preparing
         url = self._create_url(entry, path)
         source_header = _init_header(request)
@@ -358,6 +357,17 @@ class ScryptedView(HomeAssistantView):
             autoping=False,
             max_msg_size=4194304 * 4,
         ) as ws_client:
+            # Accepted only once Scrypted has: a failed upstream connect is
+            # then still an ordinary 502, where an accepted socket could only
+            # be dropped.
+            ws_server = web.WebSocketResponse(
+                protocols=req_protocols,
+                autoclose=False,
+                autoping=False,
+                max_msg_size=4194304 * 4,
+            )
+            await ws_server.prepare(request)
+
             # Proxy requests
             await asyncio.wait(
                 [
@@ -415,6 +425,14 @@ class ScryptedView(HomeAssistantView):
             # Stream response
             response = web.StreamResponse(status=result.status, headers=headers)
             response.content_type = result.content_type
+            # Kept when it still describes the body, which is whenever the
+            # client session did not decompress it. Without a length a clip
+            # goes out chunked, and Safari wants one for a ranged video reply.
+            if (
+                hdrs.CONTENT_LENGTH in result.headers
+                and hdrs.CONTENT_ENCODING not in result.headers
+            ):
+                response.content_length = int(result.headers[hdrs.CONTENT_LENGTH])
 
             try:
                 await response.prepare(request)

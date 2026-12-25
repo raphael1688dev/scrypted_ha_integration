@@ -6,7 +6,7 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from aiohttp import ClientResponseError
+from aiohttp import ClientResponseError, ServerDisconnectedError
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 from scrypted_sdk import ScryptedConnectionError
@@ -37,6 +37,7 @@ from custom_components.scrypted import http
 from custom_components.scrypted.const import (
     CONF_AUTO_REGISTER_RESOURCES,
     CONF_ENABLE_ENTITIES,
+    CONF_REGISTERED_RESOURCES,
     CONF_SCRYPTED_NVR,
     DOMAIN,
 )
@@ -636,8 +637,26 @@ async def test_async_setup_entry_rejected_login_requires_reauth(
         await scrypted.async_setup_entry(hass, entry)
 
 
-async def test_async_setup_entry_server_error_propagates(hass, patch_retrieve_token):
-    """An HTTP error that is not about credentials is not turned into reauth."""
+@pytest.mark.parametrize(
+    "error",
+    [
+        ClientResponseError(MagicMock(), (), status=500),
+        # aiohttp's ContentTypeError for a reply that is not JSON.
+        ClientResponseError(MagicMock(), (), status=200),
+        ServerDisconnectedError(),
+        TimeoutError(),
+        ValueError("not JSON"),
+    ],
+)
+async def test_async_setup_entry_transient_login_error_is_retried(
+    hass, patch_retrieve_token, error
+):
+    """A login that fails for any reason but the credentials is retried.
+
+    Home Assistant retries ConfigEntryNotReady. Anything else leaves the entry
+    failed until someone reloads it, which a Scrypted that was only slow to
+    start does not deserve, and none of these should ask for new credentials.
+    """
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={
@@ -656,9 +675,9 @@ async def test_async_setup_entry_server_error_propagates(hass, patch_retrieve_to
     entry.add_to_hass(hass)
 
     async def _raise(*args, **kwargs):
-        raise ClientResponseError(MagicMock(), (), status=500)
+        raise error
 
-    with patch_retrieve_token(_raise), pytest.raises(ClientResponseError):
+    with patch_retrieve_token(_raise), pytest.raises(ConfigEntryNotReady):
         await scrypted.async_setup_entry(hass, entry)
 
 
@@ -1204,3 +1223,182 @@ async def test_panel_config_names_its_own_entry(
     # The Scrypted token appears nowhere a browser can see it.
     kwargs = mock_register_built_in_panel.captured_kwargs
     assert "token" not in repr(kwargs)
+
+
+CARDS_URL = "/api/scrypted/{}/nvr-cards.js"
+
+
+def _resource_entry(hass, *, auto_register, owned=None, entities=False):
+    """Add an entry with the resource option set and, optionally, owned URLs."""
+    data = {
+        CONF_HOST: EXAMPLE_HOST,
+        CONF_ICON: "mdi:test",
+        CONF_NAME: "Scrypted",
+        CONF_USERNAME: "user",
+    }
+    if owned is not None:
+        data[CONF_REGISTERED_RESOURCES] = owned
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=data,
+        options={
+            CONF_AUTO_REGISTER_RESOURCES: auto_register,
+            CONF_SCRYPTED_NVR: False,
+            CONF_ENABLE_ENTITIES: entities,
+            "device_types": ["Camera", "Doorbell"],
+        },
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+async def test_register_tracks_an_existing_resource_it_owns(hass):
+    """A resource this integration registered before a restart is tracked again."""
+    url = CARDS_URL.format("entry")
+    resources = FakeStorageResources([{CONF_ID: 1, CONF_URL: url, "type": "module"}])
+    hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
+    await scrypted._async_register_lovelace_resource(hass, "entry", [url])
+    assert hass.data[scrypted._RESOURCE_TRACKER] == {"entry": {url}}
+    assert not resources.created
+
+
+async def test_auto_registered_resource_is_removed_after_a_restart(
+    hass, mock_sync_card, mock_register_built_in_panel, mock_forward_entry_setups
+):
+    """The resource the integration added goes with the entry, restart or not.
+
+    The tracker in hass.data is gone after a restart, when the resource is
+    found already registered. The entry remembers that it is the
+    integration's own, so unloading still removes it.
+    """
+    resources = FakeStorageResources()
+    hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
+    entry = _resource_entry(hass, auto_register=True)
+    url = CARDS_URL.format(entry.entry_id.lower())
+
+    assert await scrypted.async_setup_entry(hass, entry)
+    assert [item[CONF_URL] for item in resources.async_items()] == [url]
+    assert entry.data[CONF_REGISTERED_RESOURCES] == [url]
+
+    # A restart: nothing in memory, the resource and the entry data remain.
+    hass.data.pop(scrypted._RESOURCE_TRACKER)
+    hass.data.pop(DOMAIN)
+
+    assert await scrypted.async_setup_entry(hass, entry)
+    assert not resources.deleted
+    with patch.object(
+        hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)
+    ):
+        assert await scrypted.async_unload_entry(hass, entry)
+    assert resources.async_items() == []
+
+
+async def test_hand_registered_resource_is_never_claimed(
+    hass, mock_sync_card, mock_register_built_in_panel, mock_forward_entry_setups
+):
+    """A resource the user registered is left alone and not recorded as owned."""
+    entry = _resource_entry(hass, auto_register=True)
+    url = CARDS_URL.format(entry.entry_id.lower())
+    resources = FakeStorageResources([{CONF_ID: 1, CONF_URL: url, "type": "module"}])
+    hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
+
+    assert await scrypted.async_setup_entry(hass, entry)
+    assert CONF_REGISTERED_RESOURCES not in entry.data
+    with patch.object(
+        hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)
+    ):
+        assert await scrypted.async_unload_entry(hass, entry)
+    assert not resources.deleted
+
+
+async def test_turning_the_option_off_removes_an_owned_resource(
+    hass, mock_sync_card, mock_register_built_in_panel, mock_forward_entry_setups
+):
+    """With the option off, a resource the integration left behind is removed."""
+    entry = _resource_entry(hass, auto_register=False, owned=["placeholder"])
+    url = CARDS_URL.format(entry.entry_id.lower())
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_REGISTERED_RESOURCES: [url]}
+    )
+    resources = FakeStorageResources([{CONF_ID: 1, CONF_URL: url, "type": "module"}])
+    hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
+
+    assert await scrypted.async_setup_entry(hass, entry)
+    assert resources.deleted == [1]
+    assert CONF_REGISTERED_RESOURCES not in entry.data
+
+
+async def test_remove_entry_removes_owned_resources(hass):
+    """Removing an entry that is not loaded still removes its resources."""
+    entry = _resource_entry(hass, auto_register=True)
+    url = CARDS_URL.format(entry.entry_id.lower())
+    resources = FakeStorageResources(
+        [
+            {CONF_ID: 1, CONF_URL: url, "type": "module"},
+            {CONF_ID: 2, CONF_URL: "/local/other.js", "type": "module"},
+        ]
+    )
+    hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
+
+    # Nothing recorded as owned: nothing is touched.
+    await scrypted.async_remove_entry(hass, entry)
+    assert not resources.deleted
+
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_REGISTERED_RESOURCES: [url]}
+    )
+    await scrypted.async_remove_entry(hass, entry)
+    assert resources.deleted == [1]
+    assert scrypted._RESOURCE_TRACKER not in hass.data
+
+
+async def test_setup_failing_after_the_connect_disconnects_the_client(
+    hass, mock_sync_card, mock_panel_lifecycle
+):
+    """A setup that fails late leaves no client, proxy mapping or panel behind.
+
+    Home Assistant does not unload an entry whose setup failed, so the client
+    would stay connected, with its reconnect loop, next to the one the next
+    attempt creates.
+    """
+    entry = _resource_entry(hass, auto_register=False, entities=True)
+    clients = []
+    real_connect = scrypted.ScryptedClient.async_connect
+
+    async def _connect(self):
+        clients.append(self)
+        await real_connect(self)
+
+    with (
+        patch.object(scrypted.ScryptedClient, "async_connect", _connect),
+        patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            AsyncMock(side_effect=RuntimeError("platform failed")),
+        ),
+        pytest.raises(RuntimeError),
+    ):
+        await scrypted.async_setup_entry(hass, entry)
+
+    (client,) = clients
+    assert client.connected is False
+    assert client.sdk is None
+    assert DOMAIN not in hass.data
+    assert mock_panel_lifecycle["registered"] == []
+
+
+async def test_setup_failing_before_publishing_keeps_other_entries(
+    hass, mock_sync_card
+):
+    """A failure before the entry is published leaves another entry's mapping."""
+    entry = _resource_entry(hass, auto_register=False, entities=True)
+    hass.data[DOMAIN] = {"other": object()}
+    with (
+        patch.object(scrypted.dr, "async_get", side_effect=RuntimeError("boom")),
+        patch.object(scrypted, "async_remove_panel") as remove_panel,
+        pytest.raises(RuntimeError),
+    ):
+        await scrypted.async_setup_entry(hass, entry)
+    assert list(hass.data[DOMAIN]) == ["other"]
+    # Never published, so no panel of its own to remove.
+    remove_panel.assert_not_called()

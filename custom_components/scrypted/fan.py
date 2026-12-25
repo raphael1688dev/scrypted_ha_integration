@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from scrypted_sdk import ScryptedInterface
@@ -109,9 +110,19 @@ class ScryptedFan(ScryptedDeviceEntity, FanEntity):
             self._last_speed = self._status["speed"]
         super()._handle_device_update(event_details, value)
 
+    @property
+    def speed_count(self) -> int:
+        """Return the number of speeds, so the slider moves in whole steps."""
+        return self._max_speed
+
     async def async_set_percentage(self, percentage: int) -> None:
-        """Scale the percentage to the device speed range and set it."""
-        speed = round(percentage * self._max_speed / 100)
+        """Scale the percentage to the device speed range and set it.
+
+        Rounded up: any percentage above zero is at least the lowest speed,
+        where rounding to the nearest step would turn a fan with few speeds
+        off.
+        """
+        speed = math.ceil(percentage * self._max_speed / 100)
         await self._async_device_command("setFan", {"speed": speed})
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
