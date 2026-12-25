@@ -1,4 +1,8 @@
 av
+# Pinned to the version Home Assistant 2026.12.3 constrains it to: pip
+# otherwise installs a newer major release, which the test plugin's
+# fixtures cannot patch. Move it together with pytest-homeassistant.
+habluetooth==7.2.1
 home-assistant-frontend
 pytest
 pytest-asyncio
