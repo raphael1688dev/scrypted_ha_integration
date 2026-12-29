@@ -41,7 +41,6 @@ from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
 )
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 
 from .card import async_register_card, async_sync_card
@@ -64,6 +63,7 @@ from .http import (
     ScryptedSessions,
     ScryptedSessionView,
     ScryptedView,
+    async_get_scrypted_session,
     proxy_entry_id,
     retrieve_token,
 )
@@ -340,15 +340,12 @@ def _async_remember_resources(
     hass.config_entries.async_update_entry(config_entry, data=data)
 
 
-async def _async_remove_owned_resources(
-    hass: HomeAssistant, config_entry: ConfigEntry
+async def _async_remove_resources(
+    hass: HomeAssistant, entry_id: str, urls: Collection[str]
 ) -> None:
-    """Remove the resources the entry records as registered by the integration."""
-    owned = config_entry.data.get(CONF_REGISTERED_RESOURCES, ())
-    if not owned:
-        return
-    hass.data.setdefault(_RESOURCE_TRACKER, {})[config_entry.entry_id] = set(owned)
-    await _async_unregister_lovelace_resource(hass, config_entry.entry_id)
+    """Remove the Lovelace resources with these URLs, whether tracked or not."""
+    hass.data.setdefault(_RESOURCE_TRACKER, {})[entry_id] = set(urls)
+    await _async_unregister_lovelace_resource(hass, entry_id)
 
 
 async def _async_unregister_lovelace_resource(
@@ -417,11 +414,15 @@ async def _async_unregister_lovelace_resource(
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the proxy view and the bundled card, shared by every config entry."""
-    session = async_get_clientsession(hass, verify_ssl=False)
+    session = async_get_scrypted_session(hass)
     sessions = ScryptedSessions()
     hass.http.register_view(ScryptedSessionView(sessions))
     hass.http.register_view(ScryptedView(hass, session, sessions))
     await async_register_card(hass)
+    # Not only once an entry is set up: after a reboot Scrypted can take
+    # minutes to answer, and a page opened meanwhile never loads a module that
+    # is added later, so its cards would stay broken until it is reloaded.
+    await async_sync_card(hass)
     return True
 
 
@@ -453,9 +454,10 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
     # No listener reloads on this update: the entry is not loaded yet.
     await _async_ensure_entry_options(hass, config_entry)
 
-    session = async_get_clientsession(hass, verify_ssl=False)
     try:
-        token = await retrieve_token(config_entry.data, session)
+        token = await retrieve_token(
+            config_entry.data, async_get_scrypted_session(hass)
+        )
     except InvalidHost as err:
         # Only reconfiguring the host can fix this; reauth keeps the host.
         raise ConfigEntryError(str(err)) from err
@@ -526,8 +528,14 @@ async def _async_finish_setup(
 ) -> bool:
     """Set up everything that follows the login and the SDK connection."""
     hub_device_id: str | None = None
-    if client is not None:
-        device_registry = dr.async_get(hass)
+    device_registry = dr.async_get(hass)
+    if client is None:
+        # Entities are turned off, so the devices have nothing left to show.
+        for device_entry in dr.async_entries_for_config_entry(
+            device_registry, config_entry.entry_id
+        ):
+            device_registry.async_remove_device(device_entry.id)
+    else:
         hub_device = device_registry.async_get_or_create(
             config_entry_id=config_entry.entry_id,
             identifiers={(DOMAIN, config_entry.entry_id)},
@@ -556,7 +564,7 @@ async def _async_finish_setup(
     elif owned:
         # The option was turned off while the resources this integration
         # added were still registered.
-        await _async_remove_owned_resources(hass, config_entry)
+        await _async_remove_resources(hass, config_entry.entry_id, owned)
         _async_remember_resources(hass, config_entry, forget=True)
     # On every (re)load: a separately installed card takes precedence.
     await async_sync_card(hass)
@@ -661,12 +669,17 @@ async def async_remove_config_entry_device(
 
 
 async def async_remove_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
-    """Remove the dashboard resources the integration added for this entry.
+    """Remove the dashboard resources that load this entry's NVR cards.
 
-    Unloading already removes them for a loaded entry. This covers an entry
-    removed while it was not loaded, such as one whose setup kept failing.
+    Unloading a loaded entry removes only those it has a record of adding.
+    What is left goes here, whoever registered it: the ones added before 1.0.12
+    carry no record, and the proxy answers nothing for a removed entry.
     """
-    await _async_remove_owned_resources(hass, config_entry)
+    await _async_remove_resources(
+        hass,
+        config_entry.entry_id,
+        [url for _, url in _get_card_resource_definitions(config_entry.entry_id)],
+    )
 
 
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:

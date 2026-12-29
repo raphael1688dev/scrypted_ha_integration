@@ -1,5 +1,10 @@
 """Tests for scrypted cameras (snapshot-only by design)."""
 
+import asyncio
+from unittest.mock import patch
+
+import pytest
+
 from homeassistant.components.camera import (
     CAMERA_IMAGE_TIMEOUT,
     DOMAIN as CAMERA_DOMAIN,
@@ -10,7 +15,11 @@ from homeassistant.components.camera import (
 )
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from custom_components.scrypted.camera import FRESH_PICTURE_TIMEOUT_MS
+from custom_components.scrypted.camera import (
+    FRESH_PICTURE_TIMEOUT_MS,
+    LIVE_PICTURE_TIMEOUT,
+    PERIODIC_PICTURE,
+)
 from custom_components.scrypted.const import SIGNAL_CONNECTION
 from tests.conftest import setup_entry
 
@@ -138,6 +147,79 @@ async def test_thumbnail_keeps_cache_friendly_request(hass, fake_sdk):
     )
 
 
+async def test_live_view_goes_on_after_failures(hass, fake_sdk, hass_client, caplog):
+    """Home Assistant's own live view shows recent pictures for as long as it is open.
+
+    A picture that fails, as they all do without a connection to scrypted, or
+    never comes holds it up until there is a new one instead of ending it.
+    """
+    await setup_entry(hass)
+    pictures = ["first", "error", "error", "hang", "error", "second", "error"]
+    asked_for = []
+
+    async def take_picture(options):
+        asked_for.append(options)
+        picture = pictures.pop(0) if pictures else "third"
+        if picture == "error":
+            raise RuntimeError("camera busy")
+        if picture == "hang":
+            await asyncio.Event().wait()
+        return picture.encode()
+
+    device = fake_sdk.systemManager.getDeviceById("cam1")
+    object.__setattr__(device, "takePicture", take_picture)
+    fake_sdk.mediaManager.convertMediaObjectToBuffer.side_effect = lambda media, _: (
+        bytearray(media)
+    )
+    http = await hass_client()
+    with (
+        patch("homeassistant.components.camera.MIN_STREAM_INTERVAL", 0.01),
+        patch("custom_components.scrypted.camera.LIVE_PICTURE_TIMEOUT", 0.05),
+    ):
+        response = await http.get(
+            "/api/camera_proxy_stream/camera.porch_front_door_cam?interval=0.01"
+        )
+        async with asyncio.timeout(5):
+            for picture in (b"first", b"second", b"third"):
+                await response.content.readuntil(picture)
+        response.close()
+
+    assert not pictures
+    assert all(options == PERIODIC_PICTURE for options in asked_for)
+    # Logged when the pictures start failing, not for each one that does.
+    assert caplog.text.count("Failed to fetch a live view picture") == 2
+
+
+@pytest.mark.parametrize("gone", ["entry", "device"])
+async def test_live_view_ends_with_its_camera(hass, fake_sdk, hass_client, gone):
+    """A view left open would show the last picture for ever."""
+    entry = await setup_entry(hass)
+    http = await hass_client()
+    response = await http.get("/api/camera_proxy_stream/camera.porch_front_door_cam")
+    async with asyncio.timeout(5):
+        await response.content.readuntil(b"fake-jpeg")
+        if gone == "entry":
+            await hass.config_entries.async_unload(entry.entry_id)
+        else:
+            await fake_sdk.update_device("cam1")
+        await response.content.read()
+
+
+async def test_live_view_ends_without_a_picture(hass, fake_sdk, hass_client):
+    """A camera that has not given any picture has nothing to show."""
+    await setup_entry(hass)
+    fake_sdk.systemManager.getDeviceById("cam1").takePicture.side_effect = RuntimeError
+    http = await hass_client()
+    response = await http.get("/api/camera_proxy_stream/camera.porch_front_door_cam")
+    async with asyncio.timeout(5):
+        assert await response.content.read() == b""
+
+
 def test_fresh_picture_timeout_finishes_before_home_assistant_gives_up():
     """Scrypted's wait must end inside Home Assistant's own image timeout."""
     assert 0 < FRESH_PICTURE_TIMEOUT_MS < CAMERA_IMAGE_TIMEOUT * 1000
+
+
+def test_live_view_has_time_for_a_slow_camera():
+    """A camera that takes longer than a snapshot may still has a live view."""
+    assert LIVE_PICTURE_TIMEOUT > 2 * CAMERA_IMAGE_TIMEOUT

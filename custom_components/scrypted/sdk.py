@@ -18,14 +18,18 @@ from scrypted_sdk import (
 )
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util.ssl import client_context_no_verify
 
 from .const import DEFAULT_SCRYPTED_PORT
+from .http import async_get_scrypted_session
 
 __all__ = ["async_connect_sdk", "get_base_url"]
 
 PLUGIN_ID = "@scrypted/core"
+
+# A snapshot arrives as one message, and aiohttp drops the connection over a
+# message above its default of 4 MiB, which a 12 megapixel picture exceeds.
+MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 
 
 def get_base_url(host: str) -> str:
@@ -47,7 +51,8 @@ async def async_connect_sdk(
 ) -> tuple[EioRpcTransport, ScryptedStatic]:
     """Login and establish the engine.io RPC session. Returns (transport, sdk).
 
-    Login uses HA's shared session, which the SDK leaves open for its owner.
+    Login uses the integration's shared session, which the SDK leaves open for
+    its owner.
     The transport instead gets a plain session it can genuinely close: HA
     replaces close() on its own sessions with a no-op that only logs, so a
     transport built on one would leak a session per reconnect. The SSL context
@@ -60,6 +65,10 @@ async def async_connect_sdk(
             connector=aiohttp.TCPConnector(ssl=client_context_no_verify())
         ),
     )
+    # Stopping Home Assistant is not engine.io's business: it would replace
+    # the handler for Ctrl-C.
+    transport.eio.handle_sigint = False
+    transport.eio.websocket_extra_options["max_msg_size"] = MAX_MESSAGE_SIZE
     try:
         return await connect_scrypted_client(
             hass.loop,
@@ -67,7 +76,7 @@ async def async_connect_sdk(
             username,
             password,
             plugin_id=plugin_id,
-            login_session=async_get_clientsession(hass, verify_ssl=False),
+            login_session=async_get_scrypted_session(hass),
             transport=transport,
         )
     except BaseException:

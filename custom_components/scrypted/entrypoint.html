@@ -30,7 +30,11 @@
             window.location.href = target;
             // navigating within the companion app seems to require a window reload.
             // maybe due to trapping url/history changes?
-            if (search.get('reload'))
+            // Only once: the reload drops the navigation above when Scrypted
+            // has not answered it yet, and this page would then reload itself
+            // for ever.
+            const navigation = performance.getEntriesByType('navigation')[0];
+            if (search.get('reload') && navigation?.type !== 'reload')
                 setTimeout(() => window.location.reload(), 100);
         }
         main();

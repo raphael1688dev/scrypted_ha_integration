@@ -7,11 +7,18 @@ subscription, or from the scrypted NVR cards.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from typing import Any
 
+from aiohttp import web
 from scrypted_sdk import ScryptedInterface
 
-from homeassistant.components.camera import CAMERA_IMAGE_TIMEOUT, Camera
+from homeassistant.components.camera import (
+    CAMERA_IMAGE_TIMEOUT,
+    Camera,
+    async_get_still_stream,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityDescription
@@ -30,6 +37,16 @@ CAMERA_DESCRIPTION = EntityDescription(key="camera", name=None)
 # Home Assistant's own image timeout, with room left for the RPC round trip and
 # the JPEG conversion; if both sides waited the full timeout they would race.
 FRESH_PICTURE_TIMEOUT_MS = (CAMERA_IMAGE_TIMEOUT - 2) * 1000
+
+# For when a recent picture will do: scrypted's snapshot plugin then shares one
+# capture for a few seconds, accepts one up to 20s old and waits at most 3s for
+# a new one, instead of up to 10s, which would race Home Assistant's timeout.
+PERIODIC_PICTURE = {"reason": "periodic", "periodicRequest": True}
+
+# How long the live view waits for a picture before it asks anew. Longer than
+# for a snapshot, as the view has the last picture to show meanwhile: a camera
+# without the snapshot plugin, or one that only has video, can need more.
+LIVE_PICTURE_TIMEOUT = 60
 
 
 # State is pushed by scrypted and commands are independent RPC calls.
@@ -111,40 +128,80 @@ class ScryptedCamera(ScryptedDeviceEntity, Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Snapshot via Camera.takePicture, falling back to the video stream.
+        """Return a snapshot.
 
         Home Assistant passes dimensions for thumbnail refreshes, where a
-        recent image is fine. Those are flagged periodic: scrypted's snapshot
-        plugin then accepts a capture up to 20s old and waits at most 3s for a
-        fresh one, instead of up to 10s, which would race Home Assistant's own
-        image timeout. They also carry a size hint so scrypted returns a
+        recent image is fine. They also carry a size hint so scrypted returns a
         thumbnail rather than the full frame. A request without dimensions,
         such as the camera.snapshot service, wants the frame as of now, so it
         asks for an event capture: never shared, never served from cache.
         """
-        device = self.device
-        if device is None or not self.client.sdk:
-            return None
+        hint = _picture_size_hint(width, height)
+        if hint is None:
+            options = {"reason": "event", "timeout": FRESH_PICTURE_TIMEOUT_MS}
+        else:
+            # Resizing in scrypted also re-encodes, which drops the malformed
+            # COM segments some camera firmware (Dahua/Amcrest) writes; HA's
+            # turbojpeg downscale logs those as corrupt.
+            options = {"picture": hint, **PERIODIC_PICTURE}
         try:
-            if ScryptedInterface.Camera.value in (device.interfaces or []):
-                hint = _picture_size_hint(width, height)
-                if hint is None:
-                    media_object = await device.takePicture(
-                        {"reason": "event", "timeout": FRESH_PICTURE_TIMEOUT_MS}
-                    )
-                else:
-                    # Resizing in scrypted also re-encodes, which drops the
-                    # malformed COM segments some camera firmware (Dahua/Amcrest)
-                    # writes; HA's turbojpeg downscale logs those as corrupt.
-                    media_object = await device.takePicture(
-                        {"picture": hint, "reason": "periodic", "periodicRequest": True}
-                    )
-            else:
-                media_object = await device.getVideoStream()
-            buffer = await self.client.sdk.mediaManager.convertMediaObjectToBuffer(
-                media_object, "image/jpeg"
-            )
+            return await self._async_take_picture(options)
         except Exception:  # noqa: BLE001 - snapshot failures must not blow up HA
             _LOGGER.exception("Failed to fetch snapshot for %s", self.entity_id)
             return None
+
+    async def handle_async_still_stream(
+        self, request: web.Request, interval: float
+    ) -> web.StreamResponse:
+        """Serve Home Assistant's own live view, two pictures a second, from recent ones.
+
+        By default it takes a snapshot without dimensions each time, which here
+        is a capture of its own for every picture and every viewer, and it ends
+        for good at the first one that fails.
+        """
+        last_picture: bytes | None = None
+        failing = False
+
+        async def _async_live_picture() -> bytes | None:
+            """Return a recent picture, or the last one there was if that fails."""
+            nonlocal last_picture, failing
+            try:
+                async with asyncio.timeout(LIVE_PICTURE_TIMEOUT):
+                    picture = await self._async_take_picture(PERIODIC_PICTURE)
+            except Exception:  # noqa: BLE001 - the view goes on without this one
+                # Logged when it starts failing, not twice a second.
+                if not failing:
+                    _LOGGER.exception(
+                        "Failed to fetch a live view picture for %s", self.entity_id
+                    )
+                failing = True
+            else:
+                if picture is None:
+                    return None  # which ends the view: the camera is gone
+                last_picture = picture or last_picture
+                failing = False
+            return last_picture
+
+        return await async_get_still_stream(
+            request, _async_live_picture, self.content_type, interval
+        )
+
+    async def _async_take_picture(self, options: dict[str, Any]) -> bytes | None:
+        """Return a JPEG from the camera, or from its video if it takes no pictures.
+
+        None once scrypted no longer has the camera or the entry is unloaded. A
+        lost connection is an error instead.
+        """
+        device = self.device
+        sdk = self.client.sdk
+        if device is None or sdk is None:
+            return None
+        if ScryptedInterface.Camera.value in (device.interfaces or []):
+            call = device.takePicture(options)
+        else:
+            call = device.getVideoStream()
+        media_object = await self.client.async_call(call)
+        buffer = await self.client.async_call(
+            sdk.mediaManager.convertMediaObjectToBuffer(media_object, "image/jpeg")
+        )
         return bytes(buffer)

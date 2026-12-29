@@ -18,6 +18,7 @@ from aiohttp.web_exceptions import (
 )
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
+from yarl import URL
 
 from homeassistant.components.http import KEY_HASS_USER
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
@@ -166,18 +167,51 @@ async def test_retrieve_token_no_token_in_response(login_error_not_logged_in_fix
     mock_response.release.assert_called_once_with()
 
 
-async def test_retrieve_token_invalid_host_too_many_colons():
-    """Test exception is raised for invalid host with multiple colons."""
+@pytest.mark.parametrize(
+    "host",
+    [f"{HOST_WITH_PORT}:extra", f"https://{HOST_WITHOUT_PORT}", HOST_WITH_PORT + "/"],
+)
+async def test_retrieve_token_invalid_host(host):
+    """A host that is not 'ip' or 'ip:port', such as a pasted URL, is refused."""
     mock_session = AsyncMock(spec=aiohttp.ClientSession)
 
-    data = {
-        CONF_HOST: f"{HOST_WITH_PORT}:extra",
-        CONF_USERNAME: USERNAME,
-        CONF_PASSWORD: PASSWORD,
-    }
+    data = {CONF_HOST: host, CONF_USERNAME: USERNAME, CONF_PASSWORD: PASSWORD}
 
     with pytest.raises(http.InvalidHost, match="invalid Scrypted host"):
         await http.retrieve_token(data, mock_session)
+
+
+# ---------------------------------------------------------------------------
+# Shared session tests
+# ---------------------------------------------------------------------------
+
+
+async def test_session_keeps_no_cookies(hass):
+    """A login cookie set on one user's reply does not go out with the next request.
+
+    Scrypted trusts that cookie ahead of the token the proxy adds, so it would
+    make every later request that user's. The server has a name here, as
+    aiohttp never keeps cookies for an IP address.
+    """
+    cookie_jar = http.async_get_scrypted_session(hass).cookie_jar
+    url = URL(f"https://scrypted.lan:{DEFAULT_SCRYPTED_PORT}/login")
+    # What the session does with the cookies of every reply.
+    cookie_jar.update_cookies({"login_user_token": "admin"}, url)
+    assert not cookie_jar.filter_cookies(url)
+
+
+async def test_session_outlives_the_entries(hass):
+    """Unloading an entry leaves the session open for the others.
+
+    Home Assistant closes a session that was created while an entry was being
+    set up as soon as that entry unloads.
+    """
+    entry = await setup_entry(hass)
+    session = http.async_get_scrypted_session(hass)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not session.closed
+    assert http.async_get_scrypted_session(hass) is session
 
 
 # ---------------------------------------------------------------------------
@@ -561,10 +595,17 @@ async def test_handle_raises_bad_gateway_on_client_error(
 
 
 @pytest.mark.parametrize(
-    ("headers", "expected_protocols"),
+    ("headers", "expected_protocols", "chosen", "accepted"),
     [
-        ({hdrs.SEC_WEBSOCKET_PROTOCOL: "proto1, proto2"}, ["proto1", "proto2"]),
-        ({}, ()),
+        (
+            {hdrs.SEC_WEBSOCKET_PROTOCOL: "proto1, proto2"},
+            ["proto1", "proto2"],
+            "proto2",
+            ["proto2"],
+        ),
+        # Scrypted took none of the offered ones.
+        ({hdrs.SEC_WEBSOCKET_PROTOCOL: "proto1"}, ["proto1"], None, ()),
+        ({}, (), None, ()),
     ],
 )
 @pytest.mark.parametrize(
@@ -581,10 +622,15 @@ async def test_handle_websocket_builds_headers_and_query(
     mock_web_request,
     headers,
     expected_protocols,
+    chosen,
+    accepted,
     query,
     expected_suffix,
 ):
-    """_handle_websocket sets Scrypted's auth and protocols, forwarding the query."""
+    """_handle_websocket sets Scrypted's auth and protocols, forwarding the query.
+
+    The browser gets the subprotocol that Scrypted chose.
+    """
     entry = _register_entry(hass)
     request = mock_web_request(
         headers={**headers, "authorization": "Bearer ha-access-token"}, query=query
@@ -605,6 +651,7 @@ async def test_handle_websocket_builds_headers_and_query(
             return False
 
     client_ws = AsyncMock()
+    client_ws.protocol = chosen
 
     def fake_ws_connect(*args, **kwargs):
         return DummyContextManager(client_ws)
@@ -615,7 +662,7 @@ async def test_handle_websocket_builds_headers_and_query(
         patch(
             "custom_components.scrypted.http.web.WebSocketResponse",
             return_value=fake_server_ws,
-        ),
+        ) as ws_response,
         patch(
             "custom_components.scrypted.http._websocket_forward",
             AsyncMock(return_value=None),
@@ -632,6 +679,7 @@ async def test_handle_websocket_builds_headers_and_query(
         f"Bearer {TOKEN}"
     ]
     assert call_args.kwargs["protocols"] == expected_protocols
+    assert ws_response.call_args.kwargs["protocols"] == accepted
     fake_server_ws.prepare.assert_awaited_once_with(request)
     assert response == fake_server_ws
     assert forward.await_count == 2
@@ -677,7 +725,8 @@ def _proxy_request(mock_web_request, **kwargs):
     """Build a mock request suitable for _handle_request."""
     request = mock_web_request(**kwargs)
     request.method = "GET"
-    request.content = b""
+    request.content = object()
+    request.body_exists = False
     return request
 
 
@@ -698,6 +747,23 @@ async def test_handle_request_returns_buffered_small_response(
     assert response.status == 200
     assert response.body == b"hello"
     assert response.headers["X-Test"] == "1"
+
+
+@pytest.mark.parametrize("body_exists", [True, False])
+async def test_handle_request_forwards_a_body_only_if_there_is_one(
+    hass, scrypted_view, mock_web_request, body_exists
+):
+    """A request without a body stays one: an empty stream would be a body too."""
+    entry = _register_entry(hass)
+    request = _proxy_request(mock_web_request)
+    request.body_exists = body_exists
+    upstream = _FakeUpstreamResponse({hdrs.CONTENT_LENGTH: "0"})
+    scrypted_view._session.request = MagicMock(return_value=upstream)
+
+    await scrypted_view._handle_request(request, entry, API_PATH)
+
+    data = scrypted_view._session.request.call_args.kwargs["data"]
+    assert data is (request.content if body_exists else None)
 
 
 async def test_handle_request_streams_large_responses(
@@ -770,10 +836,14 @@ async def test_handle_websocket_refuses_when_upstream_is_down(
 @pytest.mark.parametrize(
     "error", [aiohttp.ClientPayloadError(), ConnectionResetError()]
 )
-async def test_handle_request_stream_error_returns_partial_response(
+async def test_handle_request_stream_error_closes_the_connection(
     hass, scrypted_view, mock_web_request, error
 ):
-    """_handle_request should swallow upstream stream errors and return the response."""
+    """A reply that breaks off is not passed off as complete.
+
+    Left open, the connection would have the browser wait for the rest of the
+    announced length instead of asking for it again.
+    """
     entry = _register_entry(hass)
     request = _proxy_request(mock_web_request)
     upstream = _FakeUpstreamResponse(
@@ -784,6 +854,35 @@ async def test_handle_request_stream_error_returns_partial_response(
     fake_stream = MagicMock()
     fake_stream.prepare = AsyncMock()
     fake_stream.write = AsyncMock()
+
+    with patch(
+        "custom_components.scrypted.http.web.StreamResponse", return_value=fake_stream
+    ):
+        response = await scrypted_view._handle_request(request, entry, API_PATH)
+
+    fake_stream.write.assert_awaited_once_with(b"chunk1")
+    assert response == fake_stream
+    request.transport.close.assert_called_once_with()
+
+
+async def test_handle_request_ends_quietly_when_the_browser_is_gone(
+    hass, scrypted_view, mock_web_request
+):
+    """A browser that leaves halfway, as a seeking player does, is no error."""
+    entry = _register_entry(hass)
+    request = _proxy_request(mock_web_request)
+    upstream = _FakeUpstreamResponse(
+        {hdrs.CONTENT_LENGTH: "5000000"}, chunks=(b"chunk1", b"chunk2")
+    )
+    scrypted_view._session.request = MagicMock(return_value=upstream)
+
+    def _connection_lost(chunk):
+        request.transport = None
+        raise aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+
+    fake_stream = MagicMock()
+    fake_stream.prepare = AsyncMock()
+    fake_stream.write = AsyncMock(side_effect=_connection_lost)
 
     with patch(
         "custom_components.scrypted.http.web.StreamResponse", return_value=fake_stream

@@ -95,27 +95,43 @@ class ScryptedLight(ScryptedDeviceEntity, LightEntity):
                 else {ColorMode.ONOFF}
             )
         self._attr_supported_color_modes = modes
+        self._has_level = ScryptedInterface.Brightness.value in interfaces
+        self._level_in_color = ColorMode.HS in modes and not self._has_level
 
     # Declared here as well: Home Assistant only treats async_added_to_hass as
     # entity_id-change safe when the overriding class carries the hook itself.
     async_entity_id_changed = ScryptedDeviceEntity.async_entity_id_changed
 
     async def async_added_to_hass(self) -> None:
-        """Subscribe to updates and fetch the color temperature range."""
+        """Subscribe to updates and ask for the color temperature range."""
         await super().async_added_to_hass()
         if ColorMode.COLOR_TEMP not in self._attr_supported_color_modes:
             return
+        # Not awaited here: a light whose plugin does not answer would hold up
+        # the lights after it, and the setup of the whole entry with them.
+        self.entry.async_create_background_task(
+            self.hass,
+            self._async_fetch_kelvin_range(),
+            name=f"scrypted_kelvin_{self.device_id}",
+        )
+
+    async def _async_fetch_kelvin_range(self) -> None:
+        """Replace Home Assistant's default range by the light's own."""
         try:
-            self._attr_max_color_temp_kelvin = round(
-                await self.device.getTemperatureMaxK()
+            max_kelvin = round(
+                await self.client.async_call(self.device.getTemperatureMaxK())
             )
-            self._attr_min_color_temp_kelvin = round(
-                await self.device.getTemperatureMinK()
+            min_kelvin = round(
+                await self.client.async_call(self.device.getTemperatureMinK())
             )
-        except Exception:  # noqa: BLE001 - fall back to HA default range
+        except Exception:  # noqa: BLE001 - the default range stays
             _LOGGER.debug(
                 "kelvin range fetch failed for %s", self.device_id, exc_info=True
             )
+            return
+        self._attr_max_color_temp_kelvin = max_kelvin
+        self._attr_min_color_temp_kelvin = min_kelvin
+        self.async_write_ha_state()
 
     @property
     def is_on(self) -> bool | None:
@@ -123,11 +139,24 @@ class ScryptedLight(ScryptedDeviceEntity, LightEntity):
         return self.raw_value
 
     @property
+    def _hsv(self) -> dict:
+        device = self.device
+        return (device.hsv if device else None) or {}
+
+    @property
+    def _level(self) -> float | None:
+        """Return the brightness in percent, as scrypted has it."""
+        if self._level_in_color:
+            value = self._hsv.get("v")
+            return None if value is None else value * 100
+        device = self.device
+        return device.brightness if device else None
+
+    @property
     def brightness(self) -> int | None:
         """Return the brightness on the 0-255 scale."""
-        device = self.device
-        value = device.brightness if device else None
-        return None if value is None else round(value * 255 / 100)
+        level = self._level
+        return None if level is None else round(level * 255 / 100)
 
     @property
     def color_temp_kelvin(self) -> int | None:
@@ -139,8 +168,7 @@ class ScryptedLight(ScryptedDeviceEntity, LightEntity):
     @property
     def hs_color(self) -> tuple[float, float] | None:
         """Return the hue/saturation color, or None if not reported."""
-        device = self.device
-        hsv = (device.hsv if device else None) or {}
+        hsv = self._hsv
         if hsv.get("h") is None:
             return None
         return (hsv["h"], (hsv.get("s") or 0) * 100)
@@ -174,19 +202,28 @@ class ScryptedLight(ScryptedDeviceEntity, LightEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the light and apply any requested brightness or color."""
         await self._async_device_command("turnOn")
+        level = self._level
+        hs_color = kwargs.get(ATTR_HS_COLOR)
         if ATTR_BRIGHTNESS in kwargs:
+            # Never 0, which turns a light off.
+            level = max(1, round(kwargs[ATTR_BRIGHTNESS] * 100 / 255))
+            if self._has_level:
+                await self._async_device_command("setBrightness", level)
+            elif self._level_in_color and hs_color is None:
+                # White if a tone of white follows, else the color it has.
+                keep_color = ATTR_COLOR_TEMP_KELVIN not in kwargs
+                hs_color = (keep_color and self.hs_color) or (0, 0)
+        if hs_color is not None:
+            # Many plugins take the value for the brightness, so it has to be
+            # the level the light is at, not the value of its last color.
+            value = min(level / 100, 1) if level else self._hsv.get("v") or 1
             await self._async_device_command(
-                "setBrightness", round(kwargs[ATTR_BRIGHTNESS] * 100 / 255)
+                "setHsv", hs_color[0], hs_color[1] / 100, value
             )
         if ATTR_COLOR_TEMP_KELVIN in kwargs:
             await self._async_device_command(
                 "setColorTemperature", kwargs[ATTR_COLOR_TEMP_KELVIN]
             )
-        if ATTR_HS_COLOR in kwargs:
-            hue, saturation = kwargs[ATTR_HS_COLOR]
-            device = self.device
-            value = ((device.hsv if device else None) or {}).get("v") or 1
-            await self._async_device_command("setHsv", hue, saturation / 100, value)
         if ATTR_RGB_COLOR in kwargs:
             await self._async_device_command("setRgb", *kwargs[ATTR_RGB_COLOR])
 

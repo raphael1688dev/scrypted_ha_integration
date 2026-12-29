@@ -16,6 +16,7 @@ from homeassistant.components.fan import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util.percentage import ranged_value_to_percentage
 
 from .entity import (
     ScryptedDeviceEntity,
@@ -94,10 +95,31 @@ class ScryptedFan(ScryptedDeviceEntity, FanEntity):
         return self._status.get("maxSpeed") or 1
 
     @property
-    def percentage(self) -> int | None:
-        """Return the current speed as a percentage of maxSpeed."""
+    def is_on(self) -> bool | None:
+        """Return whether the fan runs.
+
+        Home Assistant's default takes any mode for running, but a scrypted fan
+        has one while it is off too.
+        """
+        if (active := self._status.get("active")) is not None:
+            return bool(active)
         speed = self._status.get("speed")
-        return None if speed is None else min(100, round(speed * 100 / self._max_speed))
+        return None if speed is None else speed > 0
+
+    @property
+    def percentage(self) -> int | None:
+        """Return the current speed as a percentage of maxSpeed.
+
+        Rounded down, as async_set_percentage rounds up: a fan that is set to
+        the percentage it reports has to keep its speed.
+        """
+        speed = self._status.get("speed")
+        if speed is None:
+            return None
+        if speed <= 0:
+            return 0
+        percentage = ranged_value_to_percentage((1, self._max_speed), speed)
+        return max(1, min(100, percentage))
 
     @property
     def preset_mode(self) -> str | None:
@@ -112,8 +134,12 @@ class ScryptedFan(ScryptedDeviceEntity, FanEntity):
 
     @property
     def speed_count(self) -> int:
-        """Return the number of speeds, so the slider moves in whole steps."""
-        return self._max_speed
+        """Return the number of speeds, so the slider moves in whole steps.
+
+        No more than there are percentages: maxSpeed can be in rotations per
+        minute, and a step below one percent would not change anything.
+        """
+        return max(1, min(100, int(self._max_speed)))
 
     async def async_set_percentage(self, percentage: int) -> None:
         """Scale the percentage to the device speed range and set it.

@@ -25,7 +25,6 @@ from homeassistant.const import (
     CONF_USERNAME,
 )
 from homeassistant.core import callback
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     IconSelector,
     IconSelectorConfig,
@@ -51,7 +50,12 @@ from .const import (
     EXCLUDED_DEVICE_TYPES,
     HA_PLUGIN_ID,
 )
-from .http import InvalidAuth, InvalidHost, retrieve_token
+from .http import (
+    InvalidAuth,
+    InvalidHost,
+    async_get_scrypted_session,
+    retrieve_token,
+)
 from .sdk import get_base_url
 
 _LOGGER = logging.getLogger(__name__)
@@ -108,6 +112,11 @@ def _normalized_host(host: Any) -> str | None:
         return get_base_url(host.strip()).lower()
     except ScryptedConnectionError:
         return None
+
+
+def _trimmed(user_input: dict[str, Any]) -> dict[str, Any]:
+    """Return the form's values with the host free of pasted-in spaces."""
+    return {**user_input, CONF_HOST: user_input[CONF_HOST].strip()}
 
 
 def _suggested(values: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -171,9 +180,8 @@ class ScryptedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def _async_validate(self, data: Mapping[str, Any]) -> str | None:
         """Log in with data; return a form error key, or None when it works."""
-        session = async_get_clientsession(self.hass, verify_ssl=False)
         try:
-            await retrieve_token(data, session)
+            await retrieve_token(data, async_get_scrypted_session(self.hass))
         except InvalidHost:
             return "invalid_host"
         except InvalidAuth:
@@ -213,6 +221,7 @@ class ScryptedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Handle user flow."""
         errors: dict[str, str] = {}
         if user_input is not None:
+            user_input = _trimmed(user_input)
             if self._host_taken(user_input[CONF_HOST]):
                 return self.async_abort(reason="already_configured")
             if error := await self._async_validate(user_input):
@@ -279,6 +288,7 @@ class ScryptedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry = self._get_reauth_entry()
         errors: dict[str, str] = {}
         if user_input is not None:
+            user_input = _trimmed(user_input)
             if self._host_taken(user_input[CONF_HOST], entry.entry_id):
                 errors[CONF_HOST] = "already_configured"
             elif error := await self._async_validate(user_input):
@@ -307,7 +317,7 @@ class ScryptedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
         if user_input is not None:
-            data = {**entry.data, **user_input}
+            data = {**entry.data, **_trimmed(user_input)}
             if not user_input.get(CONF_PASSWORD):
                 data[CONF_PASSWORD] = entry.data.get(CONF_PASSWORD, "")
             if self._host_taken(data[CONF_HOST], entry.entry_id):

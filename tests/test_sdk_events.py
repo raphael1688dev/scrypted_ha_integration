@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 from scrypted_sdk import PluginRemote, SystemManager
 
+from tests.conftest import linked_rpc_peers
+
 
 def make_remote_and_manager(system_state):
     """Build a PluginRemote wired like the sdk module's resolve()/loadZip."""
@@ -146,3 +148,42 @@ async def test_notify_without_system_manager_still_updates_state():
     await remote.notify("cam1", motion_details(), {"value": True})
 
     assert system_state["cam1"]["motionDetected"] == {"value": True}
+
+
+async def test_descriptor_change_reaches_no_listener_but_a_replaced_method():
+    """How the client hears of new, changed and deleted devices.
+
+    Scrypted sends them as a call to updateDeviceState on the remote. The SDK
+    tells no listener, but it looks the method up on the remote it was given,
+    so replacing it there catches every change.
+    """
+    system_state = {"cam1": {"name": {"value": "Cam"}}}
+    remote, manager = make_remote_and_manager(system_state)
+    server, client = linked_rpc_peers()
+    client.params["remote"] = remote
+    scrypted = await server.getParam("remote")
+
+    async def _send(device_id, state):
+        # A one-way call: it returns before the other side has run it.
+        await scrypted.updateDeviceState(device_id, state)
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    calls = []
+    manager.listen(lambda *args: calls.append(args))
+    changed = {"name": {"value": "Cam"}, "interfaces": {"value": ["Camera"]}}
+    await _send("cam1", changed)
+    assert system_state["cam1"] == changed
+    assert calls == []
+
+    original = remote.updateDeviceState
+    seen = []
+
+    async def _update_device_state(device_id, state):
+        await original(device_id, state)
+        seen.append((device_id, device_id in system_state))
+
+    remote.updateDeviceState = _update_device_state
+    await _send("cam2", changed)
+    await _send("cam1", None)
+    assert seen == [("cam2", True), ("cam1", False)]

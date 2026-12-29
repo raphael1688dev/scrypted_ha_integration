@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
+import json
 import logging
+from typing import Any
 
 from scrypted_sdk import ScryptedInterface, ScryptedMimeTypes
 from yarl import URL
 
 from homeassistant.components.camera import DynamicStreamSettings
-from homeassistant.components.http.auth import async_sign_path
+from homeassistant.components.http.auth import SIGN_QUERY_PARAM, async_sign_path
 from homeassistant.components.media_player import BrowseError, MediaClass
 from homeassistant.components.media_source import (
     BrowseMediaSource,
@@ -18,11 +21,7 @@ from homeassistant.components.media_source import (
     PlayMedia,
     Unresolvable,
 )
-from homeassistant.components.stream import (
-    FORMAT_CONTENT_TYPE,
-    HLS_PROVIDER,
-    create_stream,
-)
+from homeassistant.components.stream import HLS_PROVIDER, create_stream
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
@@ -30,12 +29,19 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN
 from .entity import device_matches
 from .http import proxy_entry_id
+from .hub import ScryptedClient
 
 _LOGGER = logging.getLogger(__name__)
 
 DAYS_SHOWN = 7
-# Thumbnails load as plain <img> requests; a signed path authenticates them.
+# How long Scrypted may take to list clips or to find one. A call that a plugin
+# rejects without an error object is never answered.
+CLIP_TIMEOUT = 30
 THUMBNAIL_URL_EXPIRY = timedelta(hours=1)
+# As long as the links Home Assistant signs itself.
+VIDEO_URL_EXPIRY = timedelta(days=1)
+# The type the media browser's player checks for; it accepts no other for HLS.
+HLS_CONTENT_TYPE = "application/x-mpegURL"
 DAY_FORMAT = "%Y-%m-%d"
 
 
@@ -53,14 +59,24 @@ def _loaded_entries(hass: HomeAssistant) -> list[ConfigEntry]:
     ]
 
 
-def _proxy_url(entry_id: str, href: str) -> str:
-    """Rewrite a scrypted href to the integration's streaming proxy.
+def _media_url(hass: HomeAssistant, entry_id: str, href: str, expiry: timedelta) -> str:
+    """Return the URL at which a browser or a player opens a clip's media.
 
-    The proxy needs Home Assistant auth. Home Assistant signs a resolved
-    media URL itself; thumbnails are signed by the caller.
+    What the Scrypted server hosts goes through the integration's proxy. The
+    link is signed, as neither of them sends Home Assistant's auth; Home
+    Assistant itself signs only links without a query. A cloud camera's clips
+    can be links to its maker's servers, which work as they are.
     """
-    path_qs = URL(href).raw_path_qs
-    return f"/api/{DOMAIN}/{proxy_entry_id(entry_id)}/{path_qs.lstrip('/')}"
+    url = URL(href)
+    if url.absolute and not url.path.startswith("/endpoint/"):
+        return href
+    path = (
+        f"/api/{DOMAIN}/{proxy_entry_id(entry_id)}/{url.raw_path_qs.removeprefix('/')}"
+    )
+    # Only the signature is taken from the signed path: that one comes with its
+    # query unescaped and without a width or height.
+    signature = async_sign_path(hass, path, expiry).rpartition("=")[2]
+    return str(URL(path, encoded=True).update_query({SIGN_QUERY_PARAM: signature}))
 
 
 def _clip_title(clip: dict) -> str:
@@ -71,7 +87,59 @@ def _clip_title(clip: dict) -> str:
 
 
 def _resource_href(clip: dict, kind: str) -> str | None:
-    return ((clip.get("resources") or {}).get(kind) or {}).get("href")
+    """Return the link to a clip's video or thumbnail, None without a valid one."""
+    href = ((clip.get("resources") or {}).get(kind) or {}).get("href")
+    try:
+        URL(href)
+    except (TypeError, ValueError):
+        return None
+    return href
+
+
+def _video_id(clip: dict) -> str:
+    """Return the ID that a clip's video goes by: the clip's own if it has no other.
+
+    Scrypted NVR reads the clip's start and duration from it, but the ID it
+    gives a clip with nothing but motion in it is just the start.
+    """
+    video_id = clip.get("videoId") or clip["id"]
+    is_nvr = "/@scrypted/nvr/" in (_resource_href(clip, "thumbnail") or "")
+    if is_nvr and video_id == str(clip.get("startTime")):
+        return json.dumps(
+            {"startTime": clip["startTime"], "duration": clip.get("duration")}
+        )
+    return video_id
+
+
+async def _async_mp4_href(client: ScryptedClient, media_object: Any) -> str | None:
+    """Return Scrypted's link to a clip as an MP4 file, or None without one.
+
+    Scrypted NVR has one for each of its clips. For other plugins Scrypted
+    hosts whatever the media object holds, so the link counts only if it is to
+    a video file.
+    """
+    try:
+        link = await client.async_call(
+            client.sdk.mediaManager.convertMediaObjectToBuffer(
+                media_object, ScryptedMimeTypes.LocalUrl.value
+            )
+        )
+        href = bytes(link).decode()
+    except Exception:  # noqa: BLE001 - whatever failed, there is no link
+        _LOGGER.debug("Scrypted has no link to this clip", exc_info=True)
+        return None
+    return href if URL(href).path.endswith(".mp4") else None
+
+
+async def _async_rtsp_url(client: ScryptedClient, media_object: Any) -> str | None:
+    """Return the address of an RTSP session that plays the clip, if any."""
+    ffmpeg_input = await client.async_call(
+        client.sdk.mediaManager.convertMediaObjectToJSON(
+            media_object, ScryptedMimeTypes.FFmpegInput.value
+        )
+    )
+    urls = ffmpeg_input.get("urls") or []
+    return next(iter(urls), None) or ffmpeg_input.get("url")
 
 
 class ScryptedMediaSource(MediaSource):
@@ -111,25 +179,37 @@ class ScryptedMediaSource(MediaSource):
         clip = next((c for c in clips if c.get("id") == clip_id), None)
         if clip is None:
             raise Unresolvable(f"Clip {clip_id} not found")
-        href = _resource_href(clip, "video")
-        if href:
-            return PlayMedia(_proxy_url(entry_id, href), "video/mp4")
         client = entry.runtime_data.client
-        device = client.sdk.systemManager.getDeviceById(device_id)
-        # NVR clips carry videoId; fall back to the clip id, which scrypted
-        # uses for both.
-        media_object = await device.getVideoClip(clip.get("videoId") or clip_id)
-        ffmpeg_input = await client.sdk.mediaManager.convertMediaObjectToJSON(
-            media_object, ScryptedMimeTypes.FFmpegInput.value
-        )
-        urls = ffmpeg_input.get("urls") or []
-        rtsp_url = next(iter(urls), None) or ffmpeg_input.get("url")
+        href = _resource_href(clip, "video")
+        rtsp_url = None
+        if not href:
+            try:
+                async with asyncio.timeout(CLIP_TIMEOUT):
+                    device = client.sdk.systemManager.getDeviceById(device_id)
+                    media_object = await client.async_call(
+                        device.getVideoClip(_video_id(clip))
+                    )
+                    href = await _async_mp4_href(client, media_object)
+                    if not href:
+                        rtsp_url = await _async_rtsp_url(client, media_object)
+            except Exception as err:  # noqa: BLE001 - RPC failures surface in the UI
+                _LOGGER.debug("getVideoClip failed for %s", clip_id, exc_info=True)
+                raise Unresolvable(f"Could not load clip {clip_id}") from err
+        if href:
+            return PlayMedia(
+                _media_url(self.hass, entry_id, href, VIDEO_URL_EXPIRY), "video/mp4"
+            )
         if not rtsp_url:
             raise Unresolvable(f"Clip {clip_id} has no playable stream")
         return await self._async_hls_play_media(rtsp_url)
 
     async def _async_hls_play_media(self, rtsp_url: str) -> PlayMedia:
-        """Expose an RTSP clip session as browser-playable HLS via HA's stream component."""
+        """Expose an RTSP clip session as browser-playable HLS via HA's stream component.
+
+        A last resort: HLS players take it for a live stream, so they join near
+        the end of what has arrived and skip the start of a clip that Scrypted
+        sends faster than it plays.
+        """
         # scrypted's clip RTSP sessions are TCP; without this PyAV defaults to
         # UDP and fails with "Invalid data found when processing input".
         stream = create_stream(
@@ -145,8 +225,10 @@ class ScryptedMediaSource(MediaSource):
         # process. Arming it here lets the stream clean itself up; fetching the
         # playlist resets it to the usual idle timeout.
         provider.idle_timer.start()
+        # Not the master playlist: the frontend's player resolves the address in
+        # it against this one, which fails as this one is relative.
         return PlayMedia(
-            stream.endpoint_url(HLS_PROVIDER), FORMAT_CONTENT_TYPE[HLS_PROVIDER]
+            stream.endpoint_url(HLS_PROVIDER).replace("master_", ""), HLS_CONTENT_TYPE
         )
 
     def _get_entry(
@@ -240,9 +322,10 @@ class ScryptedMediaSource(MediaSource):
                     can_play=True,
                     can_expand=False,
                     thumbnail=(
-                        async_sign_path(
+                        _media_url(
                             self.hass,
-                            _proxy_url(entry.entry_id, thumbnail_href),
+                            entry.entry_id,
+                            thumbnail_href,
                             THUMBNAIL_URL_EXPIRY,
                         )
                         if thumbnail_href
@@ -276,10 +359,11 @@ class ScryptedMediaSource(MediaSource):
         start_ms = int(start.timestamp() * 1000)
         end_ms = int(end.timestamp() * 1000)
         try:
-            return (
-                await device.getVideoClips({"startTime": start_ms, "endTime": end_ms})
-                or []
-            )
+            async with asyncio.timeout(CLIP_TIMEOUT):
+                clips = await client.async_call(
+                    device.getVideoClips({"startTime": start_ms, "endTime": end_ms})
+                )
+            return clips or []
         except Exception as err:  # noqa: BLE001 - RPC failures surface in the UI
             _LOGGER.debug("getVideoClips failed for %s", device_id, exc_info=True)
             raise error_cls(f"Could not load clips for {device.name}") from err

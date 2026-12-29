@@ -24,10 +24,7 @@ async def main():
     hass = MagicMock()
     hass.loop = asyncio.get_running_loop()
     session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False))
-    sdk_module.async_get_clientsession = lambda *_, **__: session
-    sdk_module.async_create_clientsession = lambda *_, **__: aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(ssl=False)
-    )
+    sdk_module.async_get_scrypted_session = lambda _: session
 
     transport, sdk = await sdk_module.async_connect_sdk(
         hass,

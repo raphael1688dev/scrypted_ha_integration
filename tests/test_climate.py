@@ -1,5 +1,9 @@
 """Tests for scrypted thermostats."""
 
+import pytest
+
+from homeassistant.exceptions import ServiceNotSupported
+
 from tests.conftest import setup_entry
 
 TYPES = ["Camera", "Doorbell", "Thermostat"]
@@ -80,6 +84,38 @@ async def test_thermostat_turn_off(hass, fake_sdk):
         blocking=True,
     )
     device.setTemperature.assert_awaited_with({"mode": "Off"})
+
+
+@pytest.mark.parametrize(
+    ("modes", "turned_on_in"),
+    [
+        (["Off", "Heat", "Cool", "HeatCool"], "HeatCool"),
+        (["Off", "Auto", "Cool"], "Cool"),
+        (["Off", "Auto"], "Auto"),
+        # Nothing that Home Assistant would pick.
+        (["Off", "Auto", "Dry"], None),
+        ([], None),
+    ],
+)
+async def test_thermostat_turn_on(hass, fake_sdk, modes, turned_on_in):
+    """climate.turn_on works for a thermostat that has a mode to turn on in."""
+    fake_sdk.systemManager.systemState["thermo1"]["temperatureSetting"] = {
+        "value": {"availableModes": modes, "mode": "Off", "setpoint": 21}
+    }
+    await setup_entry(hass, device_types=TYPES)
+    device = fake_sdk.systemManager.getDeviceById("thermo1")
+    turn_on = hass.services.async_call(
+        "climate",
+        "turn_on",
+        {"entity_id": "climate.hallway_thermostat"},
+        blocking=True,
+    )
+    if turned_on_in is None:
+        with pytest.raises(ServiceNotSupported):
+            await turn_on
+        return
+    await turn_on
+    device.setTemperature.assert_awaited_once_with({"mode": turned_on_in})
 
 
 async def test_thermostat_set_temperature_with_hvac_mode(hass, fake_sdk):

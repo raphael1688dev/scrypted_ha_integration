@@ -61,11 +61,16 @@ type. For example, select **Sensor** but exclude the Ring plugin if Home
 Assistant's Ring integration already covers those sensors. Excluding the
 object detection plugin also hides its smart sensors.
 
+A new device gets its entities as soon as it appears in Scrypted, and so does
+what you add to one later, such as object detection on a camera. The entities
+of a device deleted in Scrypted become unavailable.
+
 When the integration reloads, it removes the devices that no longer produce
 entities, along with those entities: devices deleted in Scrypted and devices
-the options now hide (an unselected device type or an excluded plugin). A
-device whose plugin is restarting or whose camera is offline stays, since
-Scrypted still reports it. Nothing is removed while Scrypted is unreachable.
+the options now hide (an unselected device type, an excluded plugin, or every
+device once *Create entities* is off). A device whose plugin is restarting or
+whose camera is offline stays, since Scrypted still reports it. Nothing is
+removed while Scrypted is unreachable.
 
 - **Camera** — snapshots for `VideoCamera` devices. For live video use the
   bundled camera card (below) or the Scrypted NVR cards.
@@ -94,8 +99,10 @@ Scrypted still reports it. Nothing is removed while Scrypted is unreachable.
   push notifications. Off by default: anyone with Home Assistant access could
   then mute any household member's notifications.
 
-Scrypted NVR detection clips are also available in the Home Assistant media
-browser (camera → day → clip) and play through HA's stream component.
+Detection clips, from Scrypted NVR and from other plugins that keep them, are
+also available in the Home Assistant media browser (camera → day → clip). They
+play as MP4 files; a clip Scrypted has no such file of plays through HA's
+stream component.
 
 State updates are pushed; no polling. Entities reconnect automatically if the
 server restarts.
@@ -155,6 +162,11 @@ title and icon there automatically.
   `192.168.1.124` and `192.168.1.124:10443` count as the same one.
 - When the stored credentials stop working, Home Assistant asks for a new
   username and password. That form keeps the host.
+- *Automatically register Scrypted NVR Lovelace resources* adds the NVR card
+  files to your dashboard resources; turning it off or removing the integration
+  removes them. One that 1.0.11 or earlier added stays when you turn it off, as
+  nothing tells it from one you added yourself: delete it under **Settings >
+  Dashboards > Resources**.
 - **Reconfigure** changes the host or the account. Leave the password empty to
   keep the current one. Scrypted has no server ID the integration could check,
   so it cannot tell whether a new address is the same server: only change it

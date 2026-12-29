@@ -64,13 +64,14 @@ async def test_excluded_plugin_has_no_entities(hass, fake_sdk):
 async def test_new_device_added_at_runtime(hass, fake_sdk):
     """New device added at runtime."""
     await setup_entry(hass)
-    fake_sdk.systemManager.systemState["new1"] = {
-        "name": {"value": "Garage Leak"},
-        "type": {"value": "Sensor"},
-        "info": {"value": {}},
-        "interfaces": {"value": ["FloodSensor"]},
-    }
-    fake_sdk.systemManager.set_property("new1", "flooded", True)
+    await fake_sdk.update_device(
+        "new1",
+        name="Garage Leak",
+        type="Sensor",
+        info={},
+        interfaces=["FloodSensor"],
+        flooded=True,
+    )
     await hass.async_block_till_done()
     state = hass.states.get("binary_sensor.garage_leak_flooded")
     assert state is not None

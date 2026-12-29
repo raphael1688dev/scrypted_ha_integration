@@ -6,7 +6,7 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from aiohttp import ClientResponseError, ServerDisconnectedError
+from aiohttp import ClientResponseError, DummyCookieJar, ServerDisconnectedError
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 from scrypted_sdk import ScryptedConnectionError
@@ -372,8 +372,10 @@ async def test_unregister_yaml_resources_skip_deletion(hass):
     assert not resources.deleted
 
 
-async def test_async_setup_without_domain_config(hass, mock_scrypted_view):
-    """Test case for test_async_setup_without_domain_config."""
+async def test_async_setup_without_domain_config(
+    hass, mock_scrypted_view, mock_sync_card
+):
+    """The proxy and the bundled card are there before any entry is set up."""
     registered = []
     hass.http = SimpleNamespace(register_view=registered.append)
     with patch.object(scrypted, "async_register_card", AsyncMock()) as register_card:
@@ -384,7 +386,11 @@ async def test_async_setup_without_domain_config(hass, mock_scrypted_view):
     assert isinstance(session_view, scrypted.ScryptedSessionView)
     assert proxy_view == "view"
     assert mock_scrypted_view.call_args.args[2] is session_view._sessions
+    # One user's login cookie must not reach the next user's requests.
+    session = mock_scrypted_view.call_args.args[1]
+    assert isinstance(session.cookie_jar, DummyCookieJar)
     register_card.assert_awaited_once_with(hass)
+    mock_sync_card.assert_awaited_once_with(hass)
 
 
 async def test_async_setup_entry_registers_resources_and_panel(
@@ -926,6 +932,31 @@ async def test_setup_entry_entities_disabled(hass):
     assert entry.runtime_data.client is None
 
 
+async def test_turning_entities_off_removes_the_devices(hass, fake_sdk):
+    """Without entities no device stays behind, unavailable for ever."""
+    entry = await setup_entry(hass)
+    device_registry = dr.async_get(hass)
+    entity_registry = er.async_get(hass)
+    other = MockConfigEntry(domain="other")
+    other.add_to_hass(hass)
+    other_device = device_registry.async_get_or_create(
+        config_entry_id=other.entry_id, identifiers={("other", "1")}
+    )
+    assert dr.async_entries_for_config_entry(device_registry, entry.entry_id)
+    assert er.async_entries_for_config_entry(entity_registry, entry.entry_id)
+
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_ENABLE_ENTITIES: False}
+    )
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert not dr.async_entries_for_config_entry(device_registry, entry.entry_id)
+    assert not er.async_entries_for_config_entry(entity_registry, entry.entry_id)
+    assert device_registry.async_get(other_device.id) is not None
+
+
 async def test_setup_entry_auth_error_starts_reauth(hass, patch_retrieve_token):
     """HTTP 401 from token retrieval leaves the entry failed with a reauth flow."""
     entry = MockConfigEntry(
@@ -1328,25 +1359,28 @@ async def test_turning_the_option_off_removes_an_owned_resource(
     assert CONF_REGISTERED_RESOURCES not in entry.data
 
 
-async def test_remove_entry_removes_owned_resources(hass):
-    """Removing an entry that is not loaded still removes its resources."""
+@pytest.mark.parametrize("recorded", [True, False])
+async def test_remove_entry_removes_its_resources(hass, recorded):
+    """Removing an entry that is not loaded still removes its resources.
+
+    With or without a record of who registered them: versions before 1.0.12
+    kept none, and the URL answers nothing once the entry is gone.
+    """
     entry = _resource_entry(hass, auto_register=True)
     url = CARDS_URL.format(entry.entry_id.lower())
+    if recorded:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_REGISTERED_RESOURCES: [url]}
+        )
     resources = FakeStorageResources(
         [
             {CONF_ID: 1, CONF_URL: url, "type": "module"},
             {CONF_ID: 2, CONF_URL: "/local/other.js", "type": "module"},
+            {CONF_ID: 3, CONF_URL: CARDS_URL.format("other"), "type": "module"},
         ]
     )
     hass.data[LL_DOMAIN] = SimpleNamespace(resources=resources)
 
-    # Nothing recorded as owned: nothing is touched.
-    await scrypted.async_remove_entry(hass, entry)
-    assert not resources.deleted
-
-    hass.config_entries.async_update_entry(
-        entry, data={**entry.data, CONF_REGISTERED_RESOURCES: [url]}
-    )
     await scrypted.async_remove_entry(hass, entry)
     assert resources.deleted == [1]
     assert scrypted._RESOURCE_TRACKER not in hass.data

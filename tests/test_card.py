@@ -10,8 +10,10 @@ from types import SimpleNamespace
 from homeassistant.components.frontend import DATA_EXTRA_MODULE_URL
 from homeassistant.components.lovelace.const import DOMAIN as LL_DOMAIN
 from homeassistant.const import CONF_ID, CONF_URL
+from homeassistant.setup import async_setup_component
 
 from custom_components.scrypted import card
+from custom_components.scrypted.const import DOMAIN
 from tests.conftest import setup_entry
 from tests.test_init import FakeStorageResources
 
@@ -58,6 +60,17 @@ async def test_card_is_served_and_loaded_on_every_page(hass, hass_client):
     # A reload neither drops the module nor registers it a second time.
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
+    assert _bundled_card_loaded(hass)
+
+
+async def test_card_is_loaded_before_any_entry(hass):
+    """A page opened before Scrypted answers has the card already.
+
+    After a reboot Scrypted can take minutes to start, and an open page never
+    loads a module that is added later.
+    """
+    assert await async_setup_component(hass, DOMAIN, {})
+    assert not hass.config_entries.async_loaded_entries(DOMAIN)
     assert _bundled_card_loaded(hass)
 
 

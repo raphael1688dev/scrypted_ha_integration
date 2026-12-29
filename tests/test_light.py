@@ -1,6 +1,12 @@
 """Tests for scrypted lights."""
 
+import asyncio
 import copy
+import logging
+
+import pytest
+
+from homeassistant.helpers import entity_registry as er
 
 from tests.conftest import setup_entry
 
@@ -91,6 +97,146 @@ async def test_onoff_only_light_and_kelvin_failure(hass, fake_sdk, system_state)
     assert desk is not None
 
 
+async def test_kelvin_range_holds_nothing_up(hass, fake_sdk):
+    """A light is there with the default range before its plugin has answered."""
+    answer = asyncio.Event()
+
+    async def get_min():
+        await answer.wait()
+        return 2700
+
+    device = fake_sdk.systemManager.getDeviceById("light1")
+    object.__setattr__(device, "getTemperatureMinK", get_min)
+    await setup_entry(hass, device_types=TYPES)
+    state = hass.states.get("light.desk_light")
+    assert state.state == "off"
+    assert state.attributes["min_color_temp_kelvin"] == 2000
+
+    answer.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    state = hass.states.get("light.desk_light")
+    assert state.attributes["min_color_temp_kelvin"] == 2700
+    assert state.attributes["max_color_temp_kelvin"] == 6500
+
+
+@pytest.mark.parametrize("answer", [None, "warm"])
+async def test_senseless_kelvin_range_is_ignored(hass, fake_sdk, caplog, answer):
+    """Whatever the plugin answers, the light works with the default range."""
+    device = fake_sdk.systemManager.getDeviceById("light1")
+    device.getTemperatureMaxK.return_value = answer
+    await setup_entry(hass, device_types=TYPES)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get("light.desk_light").state == "off"
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+async def test_kelvin_range_of_a_removed_light(hass, fake_sdk, caplog):
+    """An answer that comes after the light was removed is dropped."""
+    answer = asyncio.Event()
+
+    async def get_min():
+        await answer.wait()
+        return 2700
+
+    device = fake_sdk.systemManager.getDeviceById("light1")
+    object.__setattr__(device, "getTemperatureMinK", get_min)
+    await setup_entry(hass, device_types=TYPES)
+    er.async_get(hass).async_remove("light.desk_light")
+    await hass.async_block_till_done()
+    answer.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get("light.desk_light") is None
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+async def test_lowest_brightness_does_not_turn_the_light_off(hass, fake_sdk):
+    """Brightness 1 of 255 rounds to level 0, which scrypted takes for off."""
+    await setup_entry(hass, device_types=TYPES)
+    device = fake_sdk.systemManager.getDeviceById("light1")
+    await hass.services.async_call(
+        "light",
+        "turn_on",
+        {"entity_id": "light.desk_light", "brightness": 1},
+        blocking=True,
+    )
+    device.setBrightness.assert_awaited_once_with(1)
+
+
+async def test_color_keeps_the_brightness(hass, fake_sdk):
+    """A color is sent with the light's level: many plugins apply its value as that."""
+    await setup_entry(hass, device_types=TYPES)
+    device = fake_sdk.systemManager.getDeviceById("light1")
+    fake_sdk.systemManager.set_property("light1", "hsv", {"h": 0, "s": 1, "v": 1})
+
+    async def turn_on(**data):
+        await hass.services.async_call(
+            "light", "turn_on", {"entity_id": "light.desk_light", **data}, blocking=True
+        )
+
+    # The level it is at.
+    await turn_on(hs_color=[240, 100])
+    device.setHsv.assert_awaited_with(240, 1.0, 0.5)
+    # The level it gets with the color.
+    await turn_on(hs_color=[240, 100], brightness=51)
+    device.setBrightness.assert_awaited_with(20)
+    device.setHsv.assert_awaited_with(240, 1.0, 0.2)
+    # Without a level, the value of its last color.
+    fake_sdk.systemManager.set_property("light1", "brightness", None)
+    fake_sdk.systemManager.set_property("light1", "hsv", {"h": 0, "s": 1, "v": 0.7})
+    await turn_on(hs_color=[240, 100])
+    device.setHsv.assert_awaited_with(240, 1.0, 0.7)
+    # The level it comes on at, which may be off its scale.
+    device.turnOn.side_effect = lambda: fake_sdk.systemManager.set_property(
+        "light1", "brightness", 30
+    )
+    await turn_on(hs_color=[240, 100])
+    device.setHsv.assert_awaited_with(240, 1.0, 0.3)
+    device.turnOn.side_effect = lambda: fake_sdk.systemManager.set_property(
+        "light1", "brightness", 255
+    )
+    await turn_on(hs_color=[240, 100])
+    device.setHsv.assert_awaited_with(240, 1.0, 1)
+
+
+async def test_light_with_its_brightness_in_its_color(hass, fake_sdk, system_state):
+    """A light that has a color but no brightness of its own is dimmed by its color."""
+    system_state["light5"] = copy.deepcopy(system_state["light1"])
+    system_state["light5"]["name"] = {"value": "Hsv Bulb"}
+    system_state["light5"]["interfaces"] = {
+        "value": ["OnOff", "ColorSettingHsv", "ColorSettingTemperature", "Online"]
+    }
+    system_state["light5"]["on"] = {"value": True}
+    system_state["light5"]["hsv"] = {"value": {"h": 120, "s": 0.5, "v": 0.4}}
+    del system_state["light5"]["brightness"]
+    await setup_entry(hass, device_types=TYPES)
+    assert hass.states.get("light.hsv_bulb").attributes["brightness"] == 102
+
+    device = fake_sdk.systemManager.getDeviceById("light5")
+
+    async def turn_on(**data):
+        await hass.services.async_call(
+            "light", "turn_on", {"entity_id": "light.hsv_bulb", **data}, blocking=True
+        )
+
+    await turn_on(brightness=204)
+    device.setHsv.assert_awaited_with(120, 0.5, 0.8)
+    await turn_on(brightness=204, hs_color=[240, 100])
+    device.setHsv.assert_awaited_with(240, 1.0, 0.8)
+    # A scene brings back a tone of white, which must be what the light ends with.
+    commands = []
+    device.setHsv.side_effect = lambda *args: commands.append(args)
+    device.setColorTemperature.side_effect = commands.append
+    await turn_on(brightness=204, color_temp_kelvin=3000)
+    assert commands == [(0, 0, 0.8), 3000]
+    # Its color is not known: white.
+    fake_sdk.systemManager.set_property("light5", "hsv", None)
+    await hass.async_block_till_done()
+    assert hass.states.get("light.hsv_bulb").attributes["brightness"] is None
+    await turn_on(brightness=204)
+    device.setHsv.assert_awaited_with(0, 0, 0.8)
+    device.setBrightness.assert_not_awaited()
+
+
 async def test_rgb_light_color_mode_and_command(hass, fake_sdk, system_state):
     """Rgb light color mode and command."""
     system_state["light3"] = copy.deepcopy(system_state["light1"])
@@ -117,6 +263,16 @@ async def test_rgb_light_color_mode_and_command(hass, fake_sdk, system_state):
         blocking=True,
     )
     device.setRgb.assert_awaited_once_with(10, 20, 30)
+    # Home Assistant offers a brightness for any light with a color. This one
+    # has none, and would answer the command with an error.
+    await hass.services.async_call(
+        "light",
+        "turn_on",
+        {"entity_id": "light.rgb_strip", "brightness": 51},
+        blocking=True,
+    )
+    device.setBrightness.assert_not_awaited()
+    device.setHsv.assert_not_awaited()
 
     # missing rgb -> rgb_color attribute is None
     fake_sdk.systemManager.set_property("light3", "rgb", None)

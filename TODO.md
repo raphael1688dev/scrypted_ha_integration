@@ -47,22 +47,8 @@ passwords; move those UI fields into the options flow so credential updates
 only prompt for authentication details. Once the options flow exposes these
 fields, remove them from the credentials step to reduce user confusion.
 
-## 7. NVR clips: inline playback in Chrome
+## 7. Controllable device follow-ups
 
-Clips resolve to HLS through HA's stream component, which plays inline on
-Safari/iOS, the companion apps and Chromecast, but not in Chrome/desktop
-because HA's generic media dialog lacks hls.js (core's camera media source
-only works via the camera entity's own player). Universal inline playback
-needs native MP4, and scrypted NVR cannot convert clips synchronously (only to
-FFmpegInput), so this would be an async NVR mp4-export flow: start the export
-on resolve, poll for completion, serve through the proxy.
-
-## 8. Controllable device follow-ups
-
-- Reconnect discovery gap: `ScryptedClient.async_connect` reseeds
-  `_known_ids` on reconnect, so devices added during an outage never fire
-  `SIGNAL_NEW_DEVICE` and get no entities until reload. Dispatch the signal
-  for genuinely new ids on reconnect; the platform helper dedups.
 - Climate `supported_features` flips between TARGET_TEMPERATURE and
   TARGET_TEMPERATURE_RANGE based on the live setpoint shape and advertises
   TURN_OFF even when "Off" is not an available mode; derive stable flags from

@@ -1,9 +1,12 @@
 """Tests for the scrypted NVR clips media source."""
 
+import asyncio
 from datetime import timedelta
+import json
 from unittest.mock import AsyncMock, Mock, patch
 
 from aiohttp import web
+import jwt
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 from yarl import URL
@@ -12,12 +15,15 @@ from homeassistant.components import media_source
 from homeassistant.components.http.auth import SIGN_QUERY_PARAM
 from homeassistant.components.media_player import BrowseError
 from homeassistant.components.media_source import Unresolvable
-from homeassistant.components.stream import FORMAT_CONTENT_TYPE, HLS_PROVIDER
+from homeassistant.components.stream import HLS_PROVIDER
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
 from custom_components import scrypted
-from custom_components.scrypted import http as scrypted_http
+from custom_components.scrypted import (
+    http as scrypted_http,
+    media_source as clip_source,
+)
 from custom_components.scrypted.const import (
     CONF_AUTO_REGISTER_RESOURCES,
     CONF_DEVICE_TYPES,
@@ -40,6 +46,19 @@ async def setup_media_source(hass):
     entry = await setup_entry(hass)
     assert await async_setup_component(hass, "media_source", {})
     return entry
+
+
+async def resolve_clip(hass, entry, clip_id="clip1"):
+    """Resolve one of today's clips of cam1."""
+    day_id = dt_util.now().strftime("%Y-%m-%d")
+    return await media_source.async_resolve_media(
+        hass, f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}/{clip_id}", None
+    )
+
+
+async def never_answers(*args):
+    """Stand in for a call that scrypted leaves unanswered."""
+    await asyncio.Event().wait()
 
 
 async def test_browse_root_lists_eligible_cameras(hass, fake_sdk):
@@ -115,30 +134,108 @@ async def test_day_window_spans_dst_transition(hass, fake_sdk):
 
 
 async def test_resolve_clip_with_resources(hass, fake_sdk):
-    """Resolve clip with resources."""
+    """A clip that comes with a link to its video is played from there."""
     entry = await setup_media_source(hass)
     device = fake_sdk.systemManager.getDeviceById("cam1")
     device.getVideoClips.return_value = [video_clip("clip1", today_ms())]
-    day_id = dt_util.now().strftime("%Y-%m-%d")
 
-    play = await media_source.async_resolve_media(
-        hass, f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}/clip1", None
-    )
-    # Home Assistant signs a resolved relative URL before handing it out.
-    assert play.url == (
+    play = await resolve_clip(hass, entry)
+    url = URL(play.url)
+    assert url.path == (
         f"/api/scrypted/{entry.entry_id.lower()}/endpoint/@scrypted/nvr/public/clip1.mp4"
     )
+    assert set(url.query) == {SIGN_QUERY_PARAM}
     assert play.mime_type == "video/mp4"
+    device.getVideoClip.assert_not_awaited()
 
 
-async def test_resolve_clip_without_resources_falls_back(hass, fake_sdk):
-    """Resolve clip without resources falls back."""
+async def test_cloud_links_are_left_alone(hass, fake_sdk):
+    """Clips a camera's maker hosts are opened there, not through the proxy."""
+    entry = await setup_media_source(hass)
+    clip = video_clip("clip1", today_ms())
+    clip["resources"] = {
+        "video": {"href": "https://share.example/abc.mp4?Signature=a%2Bb%3D&Expires=1"},
+        "thumbnail": {"href": "https://share.example/abc.jpg?Signature=c"},
+    }
+    device = fake_sdk.systemManager.getDeviceById("cam1")
+    device.getVideoClips.return_value = [clip]
+
+    play = await resolve_clip(hass, entry)
+    assert play.url == clip["resources"]["video"]["href"]
+    assert play.mime_type == "video/mp4"
+    day_id = dt_util.now().strftime("%Y-%m-%d")
+    day = await media_source.async_browse_media(
+        hass, f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}"
+    )
+    assert day.children[0].thumbnail == clip["resources"]["thumbnail"]["href"]
+
+
+@pytest.mark.parametrize("href", ["https://[camera/1.mp4", "http://nas:99999/1", 5])
+async def test_malformed_link_costs_only_what_it_leads_to(hass, fake_sdk, href):
+    """One bad link hides neither its clip nor the others of the day."""
+    entry = await setup_media_source(hass)
+    clips = [video_clip("clip1", today_ms()), video_clip("clip2", today_ms())]
+    clips[0]["resources"] = {"video": {"href": href}, "thumbnail": {"href": href}}
+    device = fake_sdk.systemManager.getDeviceById("cam1")
+    device.getVideoClips.return_value = clips
+
+    day_id = dt_util.now().strftime("%Y-%m-%d")
+    day = await media_source.async_browse_media(
+        hass, f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}"
+    )
+    assert [bool(clip.thumbnail) for clip in day.children] == [False, True]
+    # Played like a clip without a link.
+    fake_sdk.mediaManager.convertMediaObjectToBuffer.return_value = b"/endpoint/1.mp4"
+    play = await resolve_clip(hass, entry)
+    assert URL(play.url).path.endswith("/endpoint/1.mp4")
+
+
+async def test_resolve_nvr_clip_plays_the_mp4_file(hass, fake_sdk):
+    """A clip without a link is played from the MP4 file scrypted makes of it."""
+    entry = await setup_media_source(hass)
+    device = fake_sdk.systemManager.getDeviceById("cam1")
+    clip = video_clip("clip1", 1700000000000, with_resources=False)
+    # One with nothing but motion, whose ID lacks the duration.
+    clip |= {"videoId": "1700000000000", "resources": NVR_THUMBNAIL}
+    device.getVideoClips.return_value = [clip]
+    to_buffer = fake_sdk.mediaManager.convertMediaObjectToBuffer
+    to_buffer.return_value = bytearray(
+        b"/endpoint/@scrypted/nvr/clip/12/1700000000000-30000-1.mp4"
+    )
+
+    play = await resolve_clip(hass, entry)
+    device.getVideoClip.assert_awaited_once_with(
+        json.dumps({"startTime": 1700000000000, "duration": clip["duration"]})
+    )
+    to_buffer.assert_awaited_once_with(
+        device.getVideoClip.return_value, "text/x-local-uri"
+    )
+    assert URL(play.url).path == (
+        f"/api/scrypted/{entry.entry_id.lower()}"
+        "/endpoint/@scrypted/nvr/clip/12/1700000000000-30000-1.mp4"
+    )
+    assert play.mime_type == "video/mp4"
+    fake_sdk.mediaManager.convertMediaObjectToJSON.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "to_buffer",
+    [
+        AsyncMock(side_effect=RuntimeError("no converter found")),
+        # Scrypted core hosts what is not a video file too.
+        AsyncMock(return_value=b"https://10.0.0.2:10443/endpoint/45/public/0a1b2c"),
+    ],
+)
+async def test_resolve_clip_without_a_file_falls_back_to_a_stream(
+    hass, fake_sdk, to_buffer
+):
+    """A clip scrypted has no video file of is streamed as HLS."""
     entry = await setup_media_source(hass)
     device = fake_sdk.systemManager.getDeviceById("cam1")
     device.getVideoClips.return_value = [
         video_clip("clip1", today_ms(), with_resources=False)
     ]
-    day_id = dt_util.now().strftime("%Y-%m-%d")
+    fake_sdk.mediaManager.convertMediaObjectToBuffer = to_buffer
 
     fake_sdk.mediaManager.convertMediaObjectToJSON.return_value = {
         "url": "rtsp://127.0.0.1:1/x",
@@ -153,9 +250,7 @@ async def test_resolve_clip_without_resources_falls_back(hass, fake_sdk):
     with patch(
         "custom_components.scrypted.media_source.create_stream", create_stream_mock
     ):
-        play = await media_source.async_resolve_media(
-            hass, f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}/clip1", None
-        )
+        play = await resolve_clip(hass, entry)
 
     device.getVideoClip.assert_awaited_once_with("clip1")
     fake_sdk.mediaManager.convertMediaObjectToJSON.assert_awaited_once()
@@ -166,8 +261,9 @@ async def test_resolve_clip_without_resources_falls_back(hass, fake_sdk):
     assert create_stream_mock.call_args.args[1] == "rtsp://192.168.0.9:1/x"
     fake_stream.add_provider.assert_called_once_with(HLS_PROVIDER)
     fake_stream.start.assert_awaited_once()
-    assert play.url == "/api/hls/xyz/master_playlist.m3u8"
-    assert play.mime_type == FORMAT_CONTENT_TYPE[HLS_PROVIDER]
+    # What the media browser's player accepts and can open.
+    assert play.url == "/api/hls/xyz/playlist.m3u8"
+    assert play.mime_type == "application/x-mpegURL"
 
 
 async def test_resolve_clip_ffmpeg_input_without_urls_unresolvable(hass, fake_sdk):
@@ -177,24 +273,83 @@ async def test_resolve_clip_ffmpeg_input_without_urls_unresolvable(hass, fake_sd
     device.getVideoClips.return_value = [
         video_clip("clip1", today_ms(), with_resources=False)
     ]
-    day_id = dt_util.now().strftime("%Y-%m-%d")
 
     fake_sdk.mediaManager.convertMediaObjectToJSON.return_value = {"container": "rtsp"}
 
-    with pytest.raises(media_source.Unresolvable, match="clip1"):
-        await media_source.async_resolve_media(
-            hass, f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}/clip1", None
-        )
+    with pytest.raises(Unresolvable, match="clip1 has no playable stream"):
+        await resolve_clip(hass, entry)
 
 
 async def test_resolve_unknown_clip_unresolvable(hass, fake_sdk):
     """Resolve unknown clip unresolvable."""
     entry = await setup_media_source(hass)
+    with pytest.raises(Unresolvable, match="ghost"):
+        await resolve_clip(hass, entry, "ghost")
+
+
+async def _fails(*args):
+    raise RuntimeError("Unexpected token")
+
+
+@pytest.mark.parametrize("get_video_clip", [_fails, never_answers])
+async def test_resolve_clip_failure_is_unresolvable(hass, fake_sdk, get_video_clip):
+    """A clip scrypted cannot find, or never answers for, says so in the browser."""
+    entry = await setup_media_source(hass)
+    device = fake_sdk.systemManager.getDeviceById("cam1")
+    device.getVideoClips.return_value = [
+        video_clip("clip1", today_ms(), with_resources=False)
+    ]
+    object.__setattr__(device, "getVideoClip", get_video_clip)
+    with (
+        patch.object(clip_source, "CLIP_TIMEOUT", 0.01),
+        pytest.raises(Unresolvable, match="Could not load clip clip1"),
+    ):
+        await resolve_clip(hass, entry)
+
+
+async def test_browse_day_does_not_wait_for_ever(hass, fake_sdk):
+    """Clips that scrypted never lists are reported as an error."""
+    entry = await setup_media_source(hass)
+    device = fake_sdk.systemManager.getDeviceById("cam1")
+    object.__setattr__(device, "getVideoClips", never_answers)
     day_id = dt_util.now().strftime("%Y-%m-%d")
-    with pytest.raises(media_source.Unresolvable, match="ghost"):
-        await media_source.async_resolve_media(
-            hass, f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}/ghost", None
+    with (
+        patch.object(clip_source, "CLIP_TIMEOUT", 0.01),
+        pytest.raises(BrowseError, match="Could not load clips"),
+    ):
+        await media_source.async_browse_media(
+            hass, f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}"
         )
+
+
+NVR_THUMBNAIL = {
+    "thumbnail": {"href": "/endpoint/@scrypted/nvr/hotlink-ok/thumbnail/12/1700.jpg"}
+}
+
+
+@pytest.mark.parametrize(
+    ("clip", "expected"),
+    [
+        # An NVR clip with nothing but motion: its ID lacks the duration.
+        (
+            {"videoId": "1700", "resources": NVR_THUMBNAIL},
+            json.dumps({"startTime": 1700, "duration": 30000}),
+        ),
+        # One with detections has both in its ID.
+        (
+            {"videoId": '{"startTime":1700}', "resources": NVR_THUMBNAIL},
+            '{"startTime":1700}',
+        ),
+        # Another plugin's ID is its own business.
+        ({"videoId": "1700"}, "1700"),
+        ({"videoId": "a/b.mp4", "resources": NVR_THUMBNAIL}, "a/b.mp4"),
+        ({}, "clip1"),
+    ],
+)
+def test_video_id(clip, expected):
+    """The NVR's getVideoClip reads the start and duration from the ID."""
+    clip = {"id": "clip1", "startTime": 1700, "duration": 30000, **clip}
+    assert clip_source._video_id(clip) == expected
 
 
 async def test_browse_errors(hass, fake_sdk):
@@ -338,7 +493,6 @@ async def test_resolve_empty_video_href_falls_back_to_stream(hass, fake_sdk):
     clip["resources"]["video"]["href"] = ""
     clip.pop("videoId")
     device.getVideoClips.return_value = [clip]
-    day_id = dt_util.now().strftime("%Y-%m-%d")
 
     with patch(
         "custom_components.scrypted.media_source.create_stream"
@@ -346,21 +500,31 @@ async def test_resolve_empty_video_href_falls_back_to_stream(hass, fake_sdk):
         stream = mock_create_stream.return_value
         stream.start = AsyncMock()
         stream.endpoint_url.return_value = "/api/hls/abc/master_playlist.m3u8"
-        result = await media_source.async_resolve_media(
-            hass,
-            f"media-source://scrypted/{entry.entry_id}/cam1/{day_id}/clip1",
-            None,
-        )
+        result = await resolve_clip(hass, entry)
 
-    assert result.url == "/api/hls/abc/master_playlist.m3u8"
+    assert result.url == "/api/hls/abc/playlist.m3u8"
     # Missing videoId falls back to the clip id.
     device.getVideoClip.assert_awaited_once_with("clip1")
     # The stream must not outlive a session that never produces data.
     stream.add_provider.return_value.idle_timer.start.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("origin", "query"),
+    [
+        ("", {}),
+        # Links as other plugins and the NVR make them: absolute, with a query
+        # that needs escaping, or with a size, which Home Assistant leaves out
+        # of the signature.
+        (
+            "https://192.168.0.9:10443",
+            {"params": '{"deviceId":"12","videoId":"a b&c+d#e%2F.mp4"}'},
+        ),
+        ("", {"detectionId": "7", "height": "512", "left": "1"}),
+    ],
+)
 async def test_signed_media_urls_open_the_proxy(
-    hass, fake_sdk, hass_client_no_auth, hass_ws_client
+    hass, fake_sdk, hass_client_no_auth, hass_ws_client, origin, query
 ):
     """Through the real server: signed media URLs need no bearer token.
 
@@ -370,7 +534,10 @@ async def test_signed_media_urls_open_the_proxy(
     """
     entry = await setup_media_source(hass)
     device = fake_sdk.systemManager.getDeviceById("cam1")
-    device.getVideoClips.return_value = [video_clip("clip1", today_ms())]
+    clip = video_clip("clip1", today_ms())
+    for resource in clip["resources"].values():
+        resource["href"] = str(URL(origin + resource["href"]).with_query(query))
+    device.getVideoClips.return_value = [clip]
     day_id = dt_util.now().strftime("%Y-%m-%d")
 
     day = await media_source.async_browse_media(
@@ -391,7 +558,12 @@ async def test_signed_media_urls_open_the_proxy(
     resolved = await ws.receive_json()
     assert resolved["success"], resolved
     clip_url = resolved["result"]["url"]
-    assert SIGN_QUERY_PARAM in URL(clip_url).query
+    # Good for as long as the links Home Assistant signs, as a player asks for
+    # more of a clip whenever it is resumed.
+    claims = jwt.decode(
+        URL(clip_url).query[SIGN_QUERY_PARAM], options={"verify_signature": False}
+    )
+    assert claims["exp"] - claims["iat"] == 24 * 60 * 60
 
     browser = await hass_client_no_auth()
     with patch.object(
@@ -408,5 +580,4 @@ async def test_signed_media_urls_open_the_proxy(
     assert handle_request.await_count == 2
     # The signature is Home Assistant's, not Scrypted's: it is not forwarded.
     for call in handle_request.await_args_list:
-        request = call.args[0]
-        assert SIGN_QUERY_PARAM not in dict(scrypted_http._upstream_query(request))
+        assert dict(scrypted_http._upstream_query(call.args[0])) == query

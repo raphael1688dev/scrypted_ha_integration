@@ -5,8 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from scrypted_sdk import ScryptedInterface
-
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
@@ -21,10 +19,8 @@ from homeassistant.helpers.event import async_call_later
 from .entity import (
     ScryptedDeviceEntity,
     ScryptedEntityDescriptionMixin,
-    async_detection_classes,
     async_setup_scrypted_platform,
     device_matches,
-    exposed_device,
 )
 
 # Seconds a detected sensor stays on after its class was last seen, matching
@@ -139,24 +135,21 @@ async def async_setup_entry(
     """Set up scrypted binary sensors."""
     client = config_entry.runtime_data.client
 
-    async def _discover(device_id: str) -> list[BinarySensorEntity]:
-        entities: list[BinarySensorEntity] = [
+    def _discover(device_id: str) -> list[BinarySensorEntity]:
+        return [
             ScryptedBinarySensor(client, config_entry, device_id, description)
             for description in BINARY_SENSORS
             if device_matches(client, device_id, description.interface)
         ]
-        if device_matches(client, device_id, ScryptedInterface.ObjectDetector.value):
-            device = exposed_device(client, device_id)
-            entities.extend(
-                ScryptedObjectDetectedSensor(
-                    client, config_entry, device_id, class_name
-                )
-                for class_name in await async_detection_classes(device)
-            )
-        return entities
+
+    def _detections(device_id: str, classes: list[str]) -> list[BinarySensorEntity]:
+        return [
+            ScryptedObjectDetectedSensor(client, config_entry, device_id, class_name)
+            for class_name in classes
+        ]
 
     await async_setup_scrypted_platform(
-        hass, config_entry, async_add_entities, _discover
+        hass, config_entry, async_add_entities, _discover, _detections
     )
 
 

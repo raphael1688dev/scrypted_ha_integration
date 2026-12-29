@@ -40,7 +40,8 @@ SPEAKER_DESCRIPTION = EntityDescription(key="speaker", translation_key="speaker"
 # scrypted starts an intercom and reports nothing when the audio ends, and the
 # length of what was sent is not known here. The speaker therefore shows as
 # playing for this many seconds, enough for an announcement, rather than until
-# someone calls media_stop.
+# someone calls media_stop. For what plays longer the state is an assumed one,
+# which has the frontend offer its stop button while the speaker is idle too.
 PLAYING_TIMEOUT = 30
 
 
@@ -77,6 +78,7 @@ class ScryptedIntercom(ScryptedDeviceEntity, MediaPlayerEntity):
         | MediaPlayerEntityFeature.BROWSE_MEDIA
     )
     _attr_state = MediaPlayerState.IDLE
+    _attr_assumed_state = True
     _cancel_idle: CALLBACK_TYPE | None = None
 
     # Declared here as well: Home Assistant only treats async_added_to_hass as
@@ -123,8 +125,8 @@ class ScryptedIntercom(ScryptedDeviceEntity, MediaPlayerEntity):
         # The scrypted server fetches the URL itself, so it must be absolute.
         media_id = async_process_play_media_url(self.hass, media_id)
         try:
-            media_object = await self.client.sdk.mediaManager.createMediaObjectFromUrl(
-                media_id
+            media_object = await self.client.async_call(
+                self.client.sdk.mediaManager.createMediaObjectFromUrl(media_id)
             )
         except Exception as err:
             raise HomeAssistantError(

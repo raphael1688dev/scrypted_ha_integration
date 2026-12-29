@@ -16,6 +16,9 @@ const RETRY_MS = [2000, 5000, 10000, 20000, 30000, 60000];
 
 async function loadCards() {
     for (let attempt = 0; ; attempt++) {
+        // Another Scrypted entry's copy of this module got here first. A
+        // second script would fail to define the same elements, every time.
+        if (customElements.get("scrypted-nvr-camera")) return;
         try {
             await ensureSession();
             const script = new URL("web-components.js", assets);

@@ -74,6 +74,19 @@ async def test_user_flow_creates_entry(hass):
     await hass.async_block_till_done()
 
 
+async def test_user_flow_ignores_spaces_around_the_host(hass, mock_retrieve_token):
+    """A host pasted with spaces around it is stored and tested without them."""
+    init_result = await _start_user_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        init_result["flow_id"], {**USER_INPUT, CONF_HOST: f" {EXAMPLE_HOST} "}
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["title"] == EXAMPLE_HOST
+    assert result["data"] == USER_INPUT
+    assert mock_retrieve_token["config_flow"].call_args.args[0] == USER_INPUT
+    await hass.async_block_till_done()
+
+
 async def test_user_flow_second_server_gets_its_own_title(hass):
     """A second server's panel does not reuse the first one's title."""
     MockConfigEntry(
@@ -218,7 +231,7 @@ async def test_upgrade_stores_credentials_and_keeps_options(hass, mock_async_rel
     entry.add_to_hass(hass)
     init_result = await entry.start_reauth_flow(hass)
     result = await hass.config_entries.flow.async_configure(
-        init_result["flow_id"], USER_INPUT
+        init_result["flow_id"], {**USER_INPUT, CONF_HOST: f"{EXAMPLE_HOST} "}
     )
     await hass.async_block_till_done()
     assert result["type"] == FlowResultType.ABORT
@@ -282,7 +295,7 @@ async def test_reconfigure_empty_password_keeps_the_stored_one(
     entry.add_to_hass(hass)
     init_result = await entry.start_reconfigure_flow(hass)
     result = await hass.config_entries.flow.async_configure(
-        init_result["flow_id"], {CONF_HOST: "new-host", CONF_USERNAME: USERNAME}
+        init_result["flow_id"], {CONF_HOST: " new-host", CONF_USERNAME: USERNAME}
     )
     await hass.async_block_till_done()
     assert result["reason"] == "reconfigure_successful"

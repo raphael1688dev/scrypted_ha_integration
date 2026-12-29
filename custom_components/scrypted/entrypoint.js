@@ -9,6 +9,13 @@ import { ensureSession } from "./session.js";
 // registered by the time this panel loads.
 const MENU_ICON_PATH = "M3,6H21V8H3V6M3,11H21V13H3V11M3,16H21V18H3V16Z";
 
+// Home Assistant takes a custom panel off the page once its tab has been
+// hidden for five minutes, and builds a new one when the tab is shown again.
+// The page the iframe had open when the tab was hidden is kept here, so that
+// the new panel opens it rather than Scrypted's start page, unless the panel's
+// address asks for another page by then (see entrypoint.html).
+let hiddenPage;
+
 class ExamplePanel extends LitElement {
     static get properties() {
         return {
@@ -17,6 +24,39 @@ class ExamplePanel extends LitElement {
             panel: { type: Object },
             _hasSession: { state: true },
         };
+    }
+
+    constructor() {
+        super();
+        if (hiddenPage?.search === window.location.search) this._resumePage = hiddenPage;
+        hiddenPage = undefined;
+        this._onVisibilityChange = () => {
+            hiddenPage = document.hidden ? this._openPage() : undefined;
+        };
+    }
+
+    connectedCallback() {
+        super.connectedCallback();
+        document.addEventListener("visibilitychange", this._onVisibilityChange);
+    }
+
+    disconnectedCallback() {
+        super.disconnectedCallback();
+        document.removeEventListener("visibilitychange", this._onVisibilityChange);
+    }
+
+    _openPage() {
+        /* The iframe may be blank still, or on another site, whose address
+           cannot be read. Only a page of this entry's Scrypted counts. */
+        try {
+            const iframe = this.renderRoot.querySelector("iframe");
+            const url = iframe.contentWindow.location.href;
+            const base = new URL(".", new URL(this._iframeUrl, document.baseURI));
+            if (url.startsWith(base.href))
+                return { panel: this._iframeUrl, search: window.location.search, url };
+        } catch {
+        }
+        return undefined;
     }
 
     updated(changedProperties) {
@@ -69,7 +109,7 @@ class ExamplePanel extends LitElement {
                 ${this._hasSession && this._iframeUrl ? html`
                     <iframe
                         title="Scrypted"
-                        src=${this._iframeUrl}
+                        src=${this._startUrl}
                         allow="fullscreen"
                     ></iframe>
                 ` : ""}
@@ -86,6 +126,12 @@ class ExamplePanel extends LitElement {
            the module source, every panel would show that first entry's
            Scrypted user. */
         return this.panel?.config?.iframe_url;
+    }
+
+    get _startUrl() {
+        return this._resumePage?.panel === this._iframeUrl
+            ? this._resumePage.url
+            : this._iframeUrl;
     }
 
     get _showMenuButton() {

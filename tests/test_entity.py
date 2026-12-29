@@ -1,16 +1,17 @@
 """Tests for discovery helpers."""
 
 from dataclasses import dataclass
+import logging
 from types import SimpleNamespace
 
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
-from homeassistant.const import CONF_HOST
+from homeassistant.const import CONF_HOST, STATE_UNAVAILABLE
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import area_registry as ar, device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.entity import EntityDescription
+from homeassistant.helpers.entity import Entity, EntityDescription
 
 from custom_components import scrypted
 from custom_components.scrypted import ScryptedRuntimeData, binary_sensor, event, light
@@ -197,25 +198,47 @@ async def test_setup_scrypted_platform_dedups_and_discovers_new(hass, fake_sdk):
     added: list = []
     calls: list[str] = []
 
-    class FakeEntity:
-        def __init__(self, uid):
-            self._attr_unique_id = uid
+    def fake_entity(unique_id):
+        entity = Entity()
+        entity._attr_unique_id = unique_id
+        return entity
 
-        @property
-        def unique_id(self):
-            return self._attr_unique_id
-
-    async def discover(device_id):  # async discover_fn is supported
+    def discover(device_id):
         calls.append(device_id)
-        return [FakeEntity("same-uid")]
+        return [fake_entity("same-uid")]
 
-    await async_setup_scrypted_platform(hass, entry, added.extend, discover)
+    def detections(device_id, classes):
+        return [fake_entity(f"{device_id}_{name}") for name in classes]
+
+    await async_setup_scrypted_platform(hass, entry, added.extend, discover, detections)
     assert calls  # swept existing devices
-    assert len(added) == 1  # duplicates suppressed across devices
+    # duplicates suppressed across devices; only cam1 has a detector
+    expected = ["same-uid", "cam1_person", "cam1_car"]
+    assert sorted(e.unique_id for e in added) == sorted(expected)
 
+    calls.clear()
     async_dispatcher_send(hass, SIGNAL_NEW_DEVICE.format(entry.entry_id), "cam1")
     await hass.async_block_till_done()
-    assert len(added) == 1  # same uid still suppressed
+    assert calls == ["cam1"]
+    assert len(added) == len(expected)  # same uids still suppressed
+
+
+async def test_device_deleted_while_hidden_comes_back(hass, fake_sdk):
+    """Home Assistant can delete a device that scrypted no longer exposes for now."""
+    entry = await setup_entry(hass)
+    device_registry = dr.async_get(hass)
+    camera = device_registry.async_get_device_by_identifier(
+        (DOMAIN, f"{entry.entry_id}_cam1"), entry.entry_id
+    )
+    await fake_sdk.update_device("cam1", type="Unknown")
+    device_registry.async_remove_device(camera.id)
+    await hass.async_block_till_done()
+    assert hass.states.get("camera.porch_front_door_cam") is None
+
+    await fake_sdk.update_device("cam1", type="Camera")
+    await hass.async_block_till_done()
+    assert hass.states.get("camera.porch_front_door_cam") is not None
+    assert hass.states.get("event.porch_front_door_cam_object_detected") is not None
 
 
 async def test_setup_scrypted_platform_no_client(hass):
@@ -338,15 +361,98 @@ def test_entity_id_change_hook_is_declared_beside_every_add_hook():
     )
 
 
-async def test_numeric_serial_number_is_registered_as_text(hass, system_state, caplog):
-    """Regression for koush/ha_scrypted#73: the registry rejects non-string serials from 2026.12."""
-    system_state["cam1"]["info"]["value"]["serialNumber"] = 123456
+async def test_numeric_device_details_are_registered_as_text(hass, system_state):
+    """The registry refuses a device with a number for a text field.
+
+    The ONVIF plugin turns "5.4" and "2032" into numbers; koush/ha_scrypted#73
+    was about the serial number.
+    """
+    system_state["cam1"]["info"]["value"] = {
+        "manufacturer": 360,
+        "model": 2032,
+        "firmware": 5.4,
+        "serialNumber": 123456,
+    }
+    system_state["cam1"]["name"]["value"] = 101
+    system_state["cam1"]["room"]["value"] = 5
     entry = await setup_entry(hass)
 
     cam = dr.async_get(hass).async_get_device_by_identifier(
         (DOMAIN, f"{entry.entry_id}_cam1"), entry.entry_id
     )
-
     assert cam is not None
-    assert cam.serial_number == "123456"
-    assert "non-string value" not in caplog.text
+    assert (cam.manufacturer, cam.model) == ("360", "2032")
+    assert (cam.sw_version, cam.serial_number) == ("5.4", "123456")
+    assert cam.name == "101"
+    assert ar.async_get(hass).async_get_area(cam.area_id).name == "5"
+    assert hass.states.get("camera.5_101") is not None
+
+
+@pytest.mark.parametrize(
+    ("info", "version"),
+    [
+        ({"version": "1.0"}, "1.0"),
+        # Reolink and UniFi put the hardware revision in "version".
+        ({"version": "IPC_523128M8MP", "firmware": "v3.1.0"}, "v3.1.0"),
+        ({"version": "", "firmware": ""}, None),
+        ({}, None),
+    ],
+)
+async def test_software_version_is_the_firmware(hass, system_state, info, version):
+    """The device page shows the firmware when the plugin reports one."""
+    system_state["cam1"]["info"]["value"] = info
+    entry = await setup_entry(hass)
+    cam = dr.async_get(hass).async_get_device_by_identifier(
+        (DOMAIN, f"{entry.entry_id}_cam1"), entry.entry_id
+    )
+    assert cam.sw_version == version
+
+
+@pytest.mark.parametrize(
+    ("address", "expected"),
+    [
+        ("http://192.0.2.5:8080/admin", "http://192.0.2.5:8080/admin"),
+        ("https://cam.example", "https://cam.example"),
+        ("192.0.2.5", None),
+        ("192.0.2.5:8080", None),
+        ("http://", None),
+        ("http://[", None),
+        ("rtsp://192.0.2.5", None),
+        ("", None),
+        (8080, None),
+        (None, None),
+    ],
+)
+async def test_incomplete_management_address_is_left_out(
+    hass, system_state, address, expected
+):
+    """An address the registry refuses would cost the device its entities."""
+    system_state["cam1"]["info"]["value"]["managementUrl"] = address
+    entry = await setup_entry(hass)
+    cam = dr.async_get(hass).async_get_device_by_identifier(
+        (DOMAIN, f"{entry.entry_id}_cam1"), entry.entry_id
+    )
+    assert cam is not None
+    assert cam.configuration_url == expected
+    assert hass.states.get("camera.porch_front_door_cam") is not None
+
+
+async def test_deleted_devices_become_unavailable(hass, fake_sdk, caplog):
+    """Deleting a device in scrypted shows at once, on every kind of entity."""
+    await setup_entry(
+        hass,
+        device_types=[
+            device["type"]["value"]
+            for device in fake_sdk.systemManager.systemState.values()
+        ],
+    )
+    entities = hass.states.async_all()
+    # The restart button is disabled by default.
+    assert {s.domain for s in entities} == set(scrypted.PLATFORMS) - {"button"}
+    assert not [s for s in entities if s.state == STATE_UNAVAILABLE]
+
+    for device_id in list(fake_sdk.systemManager.systemState):
+        await fake_sdk.update_device(device_id)
+    await hass.async_block_till_done()
+    assert {state_.state for state_ in hass.states.async_all()} == {STATE_UNAVAILABLE}
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]

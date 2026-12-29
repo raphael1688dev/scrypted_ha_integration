@@ -18,7 +18,6 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .entity import (
     MOTION_CLASS,
     ScryptedDeviceEntity,
-    async_detection_classes,
     async_setup_scrypted_platform,
     exposed_device,
 )
@@ -47,31 +46,25 @@ async def async_setup_entry(
     """Set up scrypted event entities."""
     client = config_entry.runtime_data.client
 
-    async def _discover(device_id: str) -> list[EventEntity]:
-        entities: list[EventEntity] = []
+    def _discover(device_id: str) -> list[EventEntity]:
         device = exposed_device(client, device_id)
-        if device is None:
-            return entities
-        interfaces = device.interfaces or []
-        if ScryptedInterface.ObjectDetector.value in interfaces:
-            event_types = await async_detection_classes(device)
-            if event_types:
-                entities.append(
-                    ScryptedObjectDetectionEvent(
-                        client, config_entry, device_id, OBJECT_DETECTED, event_types
-                    )
-                )
         if (
-            device.type == "Doorbell"
-            and ScryptedInterface.BinarySensor.value in interfaces
+            device is None
+            or device.type != "Doorbell"
+            or ScryptedInterface.BinarySensor.value not in (device.interfaces or [])
         ):
-            entities.append(
-                ScryptedDoorbellEvent(client, config_entry, device_id, DOORBELL)
+            return []
+        return [ScryptedDoorbellEvent(client, config_entry, device_id, DOORBELL)]
+
+    def _detections(device_id: str, classes: list[str]) -> list[EventEntity]:
+        return [
+            ScryptedObjectDetectionEvent(
+                client, config_entry, device_id, OBJECT_DETECTED, classes
             )
-        return entities
+        ]
 
     await async_setup_scrypted_platform(
-        hass, config_entry, async_add_entities, _discover
+        hass, config_entry, async_add_entities, _discover, _detections
     )
 
 

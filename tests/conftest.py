@@ -8,9 +8,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from aiohttp import ClientConnectorError, web
+from aiohttp import ClientConnectorError, DummyCookieJar, web
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
+from scrypted_sdk import rpc
 
 from homeassistant.components.http import KEY_AUTHENTICATED
 
@@ -57,6 +58,7 @@ def login_error_not_logged_in_fixture() -> dict:
 RETRIEVE_TOKEN_PATCH_TARGETS = (
     "custom_components.scrypted.retrieve_token",
     "custom_components.scrypted.config_flow.retrieve_token",
+    "custom_components.scrypted.hub.retrieve_token",
 )
 
 
@@ -68,8 +70,9 @@ def _patch_retrieve_token(side_effect):
             RETRIEVE_TOKEN_PATCH_TARGETS[0], side_effect=side_effect
         ) as scrypted_mock,
         patch(RETRIEVE_TOKEN_PATCH_TARGETS[1], side_effect=side_effect) as flow_mock,
+        patch(RETRIEVE_TOKEN_PATCH_TARGETS[2], side_effect=side_effect) as hub_mock,
     ):
-        yield {"scrypted": scrypted_mock, "config_flow": flow_mock}
+        yield {"scrypted": scrypted_mock, "config_flow": flow_mock, "hub": hub_mock}
 
 
 def _raise(exc):
@@ -92,6 +95,8 @@ def mock_retrieve_token():
     """Return a canned token unless a test overrides the patch."""
 
     async def _fake_retrieve(data, session):
+        # In a session that keeps cookies, this login would decide later ones.
+        assert isinstance(session.cookie_jar, DummyCookieJar)
         return "token"
 
     with _patch_retrieve_token(_fake_retrieve) as mocks:
@@ -379,6 +384,26 @@ def video_clip(clip_id, start_time_ms, *, detection_classes=None, with_resources
     return clip
 
 
+class RemoteMethod(AsyncMock):
+    """A method that Scrypted answers, to be called through the client only.
+
+    Awaited directly, the call would be cancelled along with whoever waits for
+    it, and the SDK does not survive that (see ScryptedClient.async_call).
+    """
+
+    def __call__(self, *args, **kwargs):
+        """Return the call, which fails outside of the client's own task."""
+        call = super().__call__(*args, **kwargs)
+
+        async def _answer():
+            if asyncio.current_task().get_name() != "scrypted_call":
+                call.close()
+                pytest.fail("a remote call has to go through the client's async_call")
+            return await call
+
+        return _answer()
+
+
 class FakeDevice:
     """Mimics plugin_remote.DeviceProxy: local property reads, async methods."""
 
@@ -386,16 +411,16 @@ class FakeDevice:
         object.__setattr__(self, "_manager", manager)
         object.__setattr__(self, "id", device_id)
         # Async RPC methods, overridable per-test.
-        object.__setattr__(self, "takePicture", AsyncMock(return_value=object()))
-        object.__setattr__(self, "getVideoStream", AsyncMock(return_value=object()))
+        object.__setattr__(self, "takePicture", RemoteMethod(return_value=object()))
+        object.__setattr__(self, "getVideoStream", RemoteMethod(return_value=object()))
         object.__setattr__(
             self,
             "getObjectTypes",
-            AsyncMock(return_value={"classes": ["person", "car"]}),
+            RemoteMethod(return_value={"classes": ["person", "car"]}),
         )
-        object.__setattr__(self, "reboot", AsyncMock())
-        object.__setattr__(self, "startIntercom", AsyncMock())
-        object.__setattr__(self, "stopIntercom", AsyncMock())
+        object.__setattr__(self, "reboot", RemoteMethod())
+        object.__setattr__(self, "startIntercom", RemoteMethod())
+        object.__setattr__(self, "stopIntercom", RemoteMethod())
         for command in (
             "turnOn",
             "turnOff",
@@ -415,13 +440,13 @@ class FakeDevice:
             "resume",
             "dock",
         ):
-            object.__setattr__(self, command, AsyncMock())
-        object.__setattr__(self, "getTemperatureMaxK", AsyncMock(return_value=6500))
-        object.__setattr__(self, "getTemperatureMinK", AsyncMock(return_value=2000))
-        object.__setattr__(self, "getVideoClips", AsyncMock(return_value=[]))
-        object.__setattr__(self, "getVideoClip", AsyncMock(return_value=object()))
+            object.__setattr__(self, command, RemoteMethod())
+        object.__setattr__(self, "getTemperatureMaxK", RemoteMethod(return_value=6500))
+        object.__setattr__(self, "getTemperatureMinK", RemoteMethod(return_value=2000))
+        object.__setattr__(self, "getVideoClips", RemoteMethod(return_value=[]))
+        object.__setattr__(self, "getVideoClip", RemoteMethod(return_value=object()))
         object.__setattr__(
-            self, "getVideoClipThumbnail", AsyncMock(return_value=object())
+            self, "getVideoClipThumbnail", RemoteMethod(return_value=object())
         )
 
     def __getattr__(self, name):
@@ -505,20 +530,47 @@ class FakeSDK:
 
     def __init__(self, system_state):
         self.systemManager = FakeSystemManager(system_state)
+
+        async def _update_device_state(device_id, device_state):
+            if device_state:
+                system_state[device_id] = device_state
+            else:
+                system_state.pop(device_id, None)
+
+        self.remote = SimpleNamespace(updateDeviceState=_update_device_state)
         self.mediaManager = SimpleNamespace(
-            convertMediaObjectToBuffer=AsyncMock(return_value=bytearray(b"fake-jpeg")),
-            convertMediaObjectToJSON=AsyncMock(
+            convertMediaObjectToBuffer=RemoteMethod(
+                return_value=bytearray(b"fake-jpeg")
+            ),
+            convertMediaObjectToJSON=RemoteMethod(
                 return_value={"url": "rtsp://localhost:34567/stream"}
             ),
-            createMediaObjectFromUrl=AsyncMock(return_value=object()),
-            convertMediaObjectToUrl=AsyncMock(
+            createMediaObjectFromUrl=RemoteMethod(return_value=object()),
+            convertMediaObjectToUrl=RemoteMethod(
                 return_value="https://scrypted.local:10443/endpoint/@scrypted/nvr/converted"
             ),
         )
 
+    async def update_device(self, device_id, **props):
+        """Change a device the way scrypted sends it: as its whole new state.
+
+        No system listener hears of it, unlike set_property. Without props the
+        device is deleted.
+        """
+        device_state = None
+        if props:
+            device_state = {
+                **self.systemManager.systemState.get(device_id, {}),
+                **state(**props),
+            }
+        await self.remote.updateDeviceState(device_id, device_state)
+
 
 class FakeTransport:
-    """Mimics EioRpcTransport, recording registered engine.io handlers."""
+    """Mimics EioRpcTransport, recording registered engine.io handlers.
+
+    One instance serves every connect of a test, as mock_connect_sdk returns it.
+    """
 
     def __init__(self):
         self.handlers = {}
@@ -526,6 +578,8 @@ class FakeTransport:
         transport = self
 
         class _Eio:
+            state = "connected"
+
             def on(self, event):
                 def decorator(fn):
                     transport.handlers[event] = fn
@@ -536,7 +590,32 @@ class FakeTransport:
         self.eio = _Eio()
 
     async def close(self):
+        """Close; engine.io fires the disconnect event for its own close too."""
         self.closed = True
+        if handler := self.handlers.get("disconnect"):
+            handler()
+
+
+def linked_rpc_peers():
+    """Return two of the SDK's RpcPeers talking to each other in this process."""
+    loop = asyncio.get_running_loop()
+    peers = []
+
+    def _sender(target):
+        def _send(message, reject=None, context=None):
+            # A proxy says goodbye when it is garbage collected, maybe later.
+            if loop.is_closed():
+                return
+            loop.call_soon(
+                lambda: loop.create_task(
+                    peers[target].handleMessage(message, context or {})
+                )
+            )
+
+        return _send
+
+    peers.extend(rpc.RpcPeer(_sender(target)) for target in (1, 0))
+    return peers
 
 
 DEFAULT_SYSTEM_STATE = {
@@ -707,6 +786,8 @@ def mock_connect_sdk(fake_sdk):
     transport = FakeTransport()
 
     async def _fake_connect(hass, host, username, password, plugin_id="@scrypted/core"):
+        # Never done at once, as a real login takes some time too.
+        await asyncio.sleep(0)
         return transport, fake_sdk
 
     with patch.object(hub, "async_connect_sdk", _fake_connect):

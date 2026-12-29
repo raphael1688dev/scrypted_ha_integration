@@ -29,7 +29,9 @@ from homeassistant.components.http import (
 from homeassistant.components.http.auth import SIGN_QUERY_PARAM
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.util.hass_dict import HassKey
 
 from .const import (
     CARDS_JS_FILENAME,
@@ -61,9 +63,32 @@ PUBLIC_FILENAMES = (
 # How long the login may take before setup gives up and retries later.
 LOGIN_TIMEOUT = ClientTimeout(total=30)
 
+DATA_CLIENT_SESSION: HassKey[aiohttp.ClientSession] = HassKey(
+    f"{DOMAIN}_client_session"
+)
+
+
+@callback
+def async_get_scrypted_session(hass: HomeAssistant) -> aiohttp.ClientSession:
+    """Return the session for every request to a Scrypted server.
+
+    It keeps no cookies. Scrypted sets a login cookie on the replies that pass
+    through the proxy and trusts it ahead of the token the proxy adds, so in
+    Home Assistant's shared session one user's login in the panel would decide
+    the Scrypted user of every request after it.
+
+    async_setup creates it: a session first created while an entry is being
+    set up would be closed again when that entry unloads.
+    """
+    if (session := hass.data.get(DATA_CLIENT_SESSION)) is None:
+        session = hass.data[DATA_CLIENT_SESSION] = async_create_clientsession(
+            hass, verify_ssl=False, cookie_jar=aiohttp.DummyCookieJar()
+        )
+    return session
+
 
 class InvalidHost(ValueError):
-    """The configured host is not 'ip' or 'ip:port'."""
+    """The configured host is not 'ip' or 'ip:port', a URL for example."""
 
 
 class InvalidAuth(ValueError):
@@ -103,7 +128,7 @@ async def retrieve_token(data: dict[str, Any], session: aiohttp.ClientSession) -
 def _entry_base_url(host: str) -> str:
     """Return the Scrypted server's base URL for a configured host."""
     ipport = host.split(":")
-    if len(ipport) > 2:
+    if len(ipport) > 2 or "/" in host:
         raise InvalidHost("invalid Scrypted host")
     ip = ipport[0]
     port = ipport[1] if len(ipport) == 2 else DEFAULT_SCRYPTED_PORT
@@ -359,9 +384,9 @@ class ScryptedView(HomeAssistantView):
         ) as ws_client:
             # Accepted only once Scrypted has: a failed upstream connect is
             # then still an ordinary 502, where an accepted socket could only
-            # be dropped.
+            # be dropped. By then the subprotocol is Scrypted's choice too.
             ws_server = web.WebSocketResponse(
-                protocols=req_protocols,
+                protocols=[ws_client.protocol] if ws_client.protocol else (),
                 autoclose=False,
                 autoping=False,
                 max_msg_size=4194304 * 4,
@@ -394,7 +419,10 @@ class ScryptedView(HomeAssistantView):
             headers=source_header,
             params=_upstream_query(request),
             allow_redirects=False,
-            data=request.content,
+            # An empty stream would go out as a chunked body, and a request
+            # with a body is not sent again when a kept-alive connection
+            # turns out to be closed.
+            data=request.content if request.body_exists else None,
             timeout=ClientTimeout(total=None),
             skip_auto_headers={hdrs.CONTENT_TYPE},
         ) as result:
@@ -445,6 +473,11 @@ class ScryptedView(HomeAssistantView):
                 ConnectionResetError,
             ) as err:
                 _LOGGER.debug("Stream error %s: %s", path, err)
+                # The browser counts on the announced length, so it would wait
+                # on this open connection for the rest. Closing it tells the
+                # player to ask for the missing part.
+                if request.transport is not None:
+                    request.transport.close()
 
             return response
 

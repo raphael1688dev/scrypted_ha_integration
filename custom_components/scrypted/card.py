@@ -76,8 +76,9 @@ async def async_sync_card(hass: HomeAssistant) -> None:
 
     Loaded as an extra module URL rather than a Lovelace resource: that works
     the same in storage and YAML dashboard modes and leaves nothing behind to
-    clean up. Called on every entry (re)load, so adding or removing a resource
-    takes effect after reloading the integration and the page.
+    clean up. Called when the integration starts and on every entry (re)load,
+    so adding or removing a resource takes effect after reloading the
+    integration and the page.
     """
     loaded = hass.data.get(DATA_CARD_LOADED, False)
     standalone = await _async_standalone_card_urls(hass)

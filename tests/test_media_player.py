@@ -133,8 +133,11 @@ async def test_playing_state_returns_to_idle_by_itself(hass, fake_sdk):
         hass, dt_util.utcnow() + timedelta(seconds=2 * PLAYING_TIMEOUT + 1)
     )
     await hass.async_block_till_done()
-    assert hass.states.get("media_player.doorbell_speaker").state == "idle"
+    state = hass.states.get("media_player.doorbell_speaker")
+    assert state.state == "idle"
     assert entity._cancel_idle is None
+    # The audio may still be playing: this keeps the frontend's stop button.
+    assert state.attributes["assumed_state"] is True
 
 
 @pytest.mark.parametrize("failing", ["createMediaObjectFromUrl", "startIntercom"])
@@ -157,9 +160,8 @@ async def test_interface_added_later_creates_the_entity(hass, fake_sdk):
     """A device that gains an interface after setup gets the entity for it."""
     await setup_entry(hass)
     assert hass.states.get("media_player.porch_front_door_cam_speaker") is None
-    manager = fake_sdk.systemManager
-    interfaces = manager.systemState["cam1"]["interfaces"]["value"]
-    manager.set_property("cam1", "interfaces", [*interfaces, "Intercom"])
+    interfaces = fake_sdk.systemManager.systemState["cam1"]["interfaces"]["value"]
+    await fake_sdk.update_device("cam1", interfaces=[*interfaces, "Intercom"])
     await hass.async_block_till_done()
     assert hass.states.get("media_player.porch_front_door_cam_speaker") is not None
     # Discovery ran again for every platform without duplicating anything.

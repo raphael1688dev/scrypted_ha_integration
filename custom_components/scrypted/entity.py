@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
-import inspect
+from functools import partial
 import logging
 from typing import Any
 
 from scrypted_sdk import ScryptedInterface
+from yarl import URL
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -42,6 +44,11 @@ ONLINE_PROPERTY = "online"
 # ObjectDetector interface); HA already exposes that signal via the motion
 # binary_sensor, so detection entities only handle classified objects.
 MOTION_CLASS = "motion"
+
+# The wait before a device that answers with an error instead of its detection
+# classes is asked again: the camera may be offline, or a plugin still starting.
+DETECTION_CLASSES_RETRY_DELAY = 30
+DETECTION_CLASSES_RETRY_MAX_DELAY = 600
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -85,61 +92,129 @@ def exposed_device(client: ScryptedClient | None, device_id: str) -> Any:
     return device
 
 
-async def async_detection_classes(device) -> list[str]:
-    """Return the detection classes the device reports, minus scrypted's motion class.
-
-    The object detection plugin appends its model's classes to the camera's
-    own, so a class can be listed twice.
-    """
-    try:
-        object_types = await device.getObjectTypes()
-        classes = list((object_types or {}).get("classes") or [])
-    except Exception:  # noqa: BLE001 - some detectors don't implement this
-        _LOGGER.debug("getObjectTypes failed for %s", device.id, exc_info=True)
-        classes = []
-    return [name for name in dict.fromkeys(classes) if name != MOTION_CLASS]
-
-
 def device_matches(client: ScryptedClient, device_id: str, interface: str) -> bool:
     """Return True if the device should produce an entity for interface."""
     device = exposed_device(client, device_id)
     return device is not None and interface in (device.interfaces or [])
 
 
+async def _async_detection_classes(client: ScryptedClient, device_id: str) -> list[str]:
+    """Return the detection classes a device reports, minus scrypted's motion class.
+
+    Waits for as long as the device takes, such as for its plugin to load a
+    model, and asks again after an error for as long as it has a detector. The
+    object detection plugin appends its model's classes to the camera's own, so
+    a class can be listed twice.
+    """
+    delay = DETECTION_CLASSES_RETRY_DELAY
+    while device_matches(client, device_id, ScryptedInterface.ObjectDetector.value):
+        device = exposed_device(client, device_id)
+        try:
+            object_types = await client.async_call(device.getObjectTypes())
+            classes = list((object_types or {}).get("classes") or [])
+            return [name for name in dict.fromkeys(classes) if name != MOTION_CLASS]
+        except Exception:  # noqa: BLE001 - whatever failed, ask again
+            _LOGGER.debug("getObjectTypes failed for %s", device_id, exc_info=True)
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, DETECTION_CLASSES_RETRY_MAX_DELAY)
+    return []
+
+
 async def async_setup_scrypted_platform(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
-    discover_fn: Callable[[str], list[Entity] | Awaitable[list[Entity]]],
+    discover_fn: Callable[[str], list[Entity]],
+    detection_fn: Callable[[str, list[str]], list[Entity]] | None = None,
 ) -> None:
-    """Shared platform setup: initial sweep + new-device discovery.
+    """Shared platform setup: initial sweep + discovery of new and changed devices.
 
-    discover_fn(device_id) returns a list of entities (may be a coroutine).
-    Entities whose unique_id was already produced are dropped, so platforms
-    keep no bookkeeping.
+    discover_fn(device_id) returns a device's entities. detection_fn(device_id,
+    classes) returns those for the object classes it detects. They follow
+    whenever the device has named its classes, so that one that is slow to
+    answer, or never does, holds up nothing else.
+    Entities whose unique_id already has one are dropped, so platforms keep no
+    bookkeeping.
     """
     client = config_entry.runtime_data.client
     if client is None:
         return
     known: set[str] = set()
+    asking: dict[str, asyncio.Task[None]] = {}
 
-    async def _discover(device_id: str) -> None:
-        result = discover_fn(device_id)
-        if inspect.isawaitable(result):
-            result = await result
-        entities = [e for e in (result or []) if e.unique_id not in known]
+    @callback
+    def _add(create_fn: Callable[..., list[Entity]], *args) -> None:
+        # The platforms are taken down before the connection is. An entity
+        # added in between would hold on to its unique ID, and the reloaded
+        # entry could not add its own.
+        if config_entry.state is ConfigEntryState.UNLOAD_IN_PROGRESS:
+            return
+        entities = [e for e in create_fn(*args) if e.unique_id not in known]
+        for entity in entities:
+            known.add(entity.unique_id)
+            # A device deleted in Home Assistant can be exposed again later.
+            entity.async_on_remove(partial(known.discard, entity.unique_id))
         if entities:
-            known.update(e.unique_id for e in entities)
             async_add_entities(entities)
 
-    for device_id in client.device_ids:
-        await _discover(device_id)
+    async def _discover_detections(device_id: str) -> None:
+        classes = await _async_detection_classes(client, device_id)
+        # Checked again: the device can be gone by the time it is answered for.
+        if classes and exposed_device(client, device_id) is not None:
+            _add(detection_fn, device_id, classes)
+
+    @callback
+    def _discover(device_id: str) -> None:
+        _add(discover_fn, device_id)
+        if detection_fn is None:
+            return
+        # Ask anew rather than after what may be left of a long delay: the
+        # device or the connection has just changed.
+        if device_id in asking:
+            asking[device_id].cancel()
+        asking[device_id] = config_entry.async_create_background_task(
+            hass, _discover_detections(device_id), name=f"scrypted_classes_{device_id}"
+        )
+
+    @callback
+    def _ask_after_reconnect(connected: bool) -> None:
+        # The connection may be what kept a device from answering.
+        if connected:
+            for device_id in [id_ for id_, task in asking.items() if not task.done()]:
+                _discover(device_id)
 
     config_entry.async_on_unload(
         async_dispatcher_connect(
             hass, SIGNAL_NEW_DEVICE.format(config_entry.entry_id), _discover
         )
     )
+    config_entry.async_on_unload(
+        async_dispatcher_connect(
+            hass, SIGNAL_CONNECTION.format(config_entry.entry_id), _ask_after_reconnect
+        )
+    )
+    for device_id in client.device_ids:
+        _discover(device_id)
+
+
+def _info_text(value: Any) -> str | None:
+    """Return a device detail as text, the only thing the registry accepts.
+
+    Plugins report numbers too: the ONVIF one turns a firmware of "5.4" into one.
+    """
+    return None if value in (None, "") else str(value)
+
+
+def _info_url(value: Any) -> str | None:
+    """Return a device's web address, or None unless it is a complete one.
+
+    The registry refuses anything else, and the device's entities with it.
+    """
+    try:
+        url = URL(value)
+    except (TypeError, ValueError):
+        return None
+    return value if url.scheme in ("http", "https") and url.host else None
 
 
 class ScryptedDeviceEntity(Entity):
@@ -171,19 +246,17 @@ class ScryptedDeviceEntity(Entity):
         # entries. It is deprecated in favour of the hub's registry id.
         hub_device_id = entry.runtime_data.hub_device_id
         assert hub_device_id is not None  # registered alongside the client
-        # Some plugins report a numeric serial; the device registry only
-        # accepts strings from HA 2026.12 on.
-        serial = info.get("serialNumber")
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{entry.entry_id}_{device_id}")},
-            name=device.name,
-            manufacturer=info.get("manufacturer"),
-            model=info.get("model"),
-            sw_version=info.get("version") or info.get("firmware"),
-            serial_number=str(serial) if serial is not None else None,
-            suggested_area=device.room,
+            name=_info_text(device.name),
+            manufacturer=_info_text(info.get("manufacturer")),
+            model=_info_text(info.get("model")),
+            # A plugin that fills in both means the hardware by "version".
+            sw_version=_info_text(info.get("firmware") or info.get("version")),
+            serial_number=_info_text(info.get("serialNumber")),
+            suggested_area=_info_text(device.room),
             via_device_id=hub_device_id,
-            configuration_url=info.get("managementUrl"),
+            configuration_url=_info_url(info.get("managementUrl")),
         )
 
     @property
@@ -279,7 +352,7 @@ class ScryptedDeviceEntity(Entity):
                 translation_placeholders={"device": self.device_id},
             )
         try:
-            return await getattr(device, method)(*args)
+            return await self.client.async_call(getattr(device, method)(*args))
         except HomeAssistantError:
             raise
         except Exception as err:

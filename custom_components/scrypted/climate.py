@@ -104,6 +104,12 @@ class ScryptedThermostat(ScryptedDeviceEntity, ClimateEntity):
     def supported_features(self) -> ClimateEntityFeature:
         """Report ranged or single setpoint support based on the current setpoint shape."""
         features = ClimateEntityFeature.TURN_OFF
+        # Whenever Home Assistant's own async_turn_on finds a mode to turn on.
+        modes = set(self.hvac_modes)
+        if modes & {HVACMode.HEAT_COOL, HVACMode.HEAT, HVACMode.COOL} or (
+            len(modes) == 2 and HVACMode.OFF in modes
+        ):
+            features |= ClimateEntityFeature.TURN_ON
         if isinstance(self._setting.get("setpoint"), (list, tuple)):
             features |= ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
         else:
