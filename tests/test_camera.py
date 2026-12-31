@@ -8,8 +8,8 @@ import pytest
 from homeassistant.components.camera import (
     CAMERA_IMAGE_TIMEOUT,
     DOMAIN as CAMERA_DOMAIN,
-    SERVICE_SNAPSHOT,
     CameraEntityFeature,
+    CameraService,
     async_get_image,
     get_camera_from_entity_id,
 )
@@ -117,7 +117,7 @@ async def test_snapshot_service_requests_a_fresh_frame(hass, fake_sdk, tmp_path)
 
     await hass.services.async_call(
         CAMERA_DOMAIN,
-        SERVICE_SNAPSHOT,
+        CameraService.SNAPSHOT,
         {"entity_id": "camera.porch_front_door_cam", "filename": str(target)},
         blocking=True,
     )

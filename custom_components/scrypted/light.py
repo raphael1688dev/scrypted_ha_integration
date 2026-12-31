@@ -9,13 +9,10 @@ from typing import Any
 from scrypted_sdk import ScryptedInterface
 
 from homeassistant.components.light import (
-    ATTR_BRIGHTNESS,
-    ATTR_COLOR_TEMP_KELVIN,
-    ATTR_HS_COLOR,
-    ATTR_RGB_COLOR,
     ColorMode,
     LightEntity,
     LightEntityDescription,
+    LightServiceArgument,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -203,15 +200,15 @@ class ScryptedLight(ScryptedDeviceEntity, LightEntity):
         """Turn on the light and apply any requested brightness or color."""
         await self._async_device_command("turnOn")
         level = self._level
-        hs_color = kwargs.get(ATTR_HS_COLOR)
-        if ATTR_BRIGHTNESS in kwargs:
+        hs_color = kwargs.get(LightServiceArgument.HS_COLOR)
+        if LightServiceArgument.BRIGHTNESS in kwargs:
             # Never 0, which turns a light off.
-            level = max(1, round(kwargs[ATTR_BRIGHTNESS] * 100 / 255))
+            level = max(1, round(kwargs[LightServiceArgument.BRIGHTNESS] * 100 / 255))
             if self._has_level:
                 await self._async_device_command("setBrightness", level)
             elif self._level_in_color and hs_color is None:
                 # White if a tone of white follows, else the color it has.
-                keep_color = ATTR_COLOR_TEMP_KELVIN not in kwargs
+                keep_color = LightServiceArgument.COLOR_TEMP_KELVIN not in kwargs
                 hs_color = (keep_color and self.hs_color) or (0, 0)
         if hs_color is not None:
             # Many plugins take the value for the brightness, so it has to be
@@ -220,12 +217,14 @@ class ScryptedLight(ScryptedDeviceEntity, LightEntity):
             await self._async_device_command(
                 "setHsv", hs_color[0], hs_color[1] / 100, value
             )
-        if ATTR_COLOR_TEMP_KELVIN in kwargs:
+        if LightServiceArgument.COLOR_TEMP_KELVIN in kwargs:
             await self._async_device_command(
-                "setColorTemperature", kwargs[ATTR_COLOR_TEMP_KELVIN]
+                "setColorTemperature", kwargs[LightServiceArgument.COLOR_TEMP_KELVIN]
             )
-        if ATTR_RGB_COLOR in kwargs:
-            await self._async_device_command("setRgb", *kwargs[ATTR_RGB_COLOR])
+        if LightServiceArgument.RGB_COLOR in kwargs:
+            await self._async_device_command(
+                "setRgb", *kwargs[LightServiceArgument.RGB_COLOR]
+            )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the light."""

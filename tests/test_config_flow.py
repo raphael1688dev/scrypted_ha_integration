@@ -38,6 +38,10 @@ USER_INPUT = {
     **CREDENTIALS_INPUT,
 }
 
+# Setting up an entry migrates it to this version. Home Assistant 2027.1 no
+# longer opens the options or reconfigure dialog of an entry on an older one.
+MINOR_VERSION = config_flow.ScryptedConfigFlow.MINOR_VERSION
+
 
 def _suggested(result, key):
     """Return the suggested value a form pre-fills for key, if any."""
@@ -264,6 +268,7 @@ async def test_reconfigure_updates_entry(hass, mock_async_reload):
     """Reconfigure rewrites the connection details and reloads once."""
     entry = MockConfigEntry(
         domain=DOMAIN,
+        minor_version=MINOR_VERSION,
         data={**USER_INPUT, CONF_HOST: "old-host"},
         options={CONF_ENABLE_ENTITIES: False},
     )
@@ -291,7 +296,11 @@ async def test_reconfigure_empty_password_keeps_the_stored_one(
     hass, mock_async_reload, mock_retrieve_token
 ):
     """Changing only the host does not require typing the password again."""
-    entry = MockConfigEntry(domain=DOMAIN, data={**USER_INPUT, CONF_HOST: "old-host"})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        minor_version=MINOR_VERSION,
+        data={**USER_INPUT, CONF_HOST: "old-host"},
+    )
     entry.add_to_hass(hass)
     init_result = await entry.start_reconfigure_flow(hass)
     result = await hass.config_entries.flow.async_configure(
@@ -308,7 +317,7 @@ async def test_reconfigure_empty_password_keeps_the_stored_one(
 async def test_reconfigure_errors(hass, mock_retrieve_token_error):
     """Reconfigure refuses another entry's host and reports login failures."""
     MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "taken"}).add_to_hass(hass)
-    entry = MockConfigEntry(domain=DOMAIN, data=USER_INPUT)
+    entry = MockConfigEntry(domain=DOMAIN, minor_version=MINOR_VERSION, data=USER_INPUT)
     entry.add_to_hass(hass)
     init_result = await entry.start_reconfigure_flow(hass)
 
@@ -329,6 +338,7 @@ async def test_options_flow_updates_entry(hass, mock_async_reload):
     """Test case for test_options_flow_updates_entry."""
     entry = MockConfigEntry(
         domain=DOMAIN,
+        minor_version=MINOR_VERSION,
         options={
             CONF_AUTO_REGISTER_RESOURCES: False,
             CONF_SCRYPTED_NVR: False,
@@ -349,6 +359,7 @@ async def test_options_flow_defaults_to_entry_data(hass):
     """Test case for test_options_flow_defaults_to_entry_data."""
     entry = MockConfigEntry(
         domain=DOMAIN,
+        minor_version=MINOR_VERSION,
         data={
             CONF_AUTO_REGISTER_RESOURCES: True,
             CONF_SCRYPTED_NVR: True,
@@ -367,6 +378,7 @@ async def test_options_flow_respects_existing_options(hass):
     """Test case for test_options_flow_respects_existing_options."""
     entry = MockConfigEntry(
         domain=DOMAIN,
+        minor_version=MINOR_VERSION,
         options={
             CONF_AUTO_REGISTER_RESOURCES: False,
             CONF_SCRYPTED_NVR: False,
@@ -397,6 +409,7 @@ async def test_options_flow_init_shows_general_step(hass):
     """Test that initializing the options flow shows the general step."""
     entry = MockConfigEntry(
         domain=DOMAIN,
+        minor_version=MINOR_VERSION,
         data={CONF_HOST: EXAMPLE_HOST},
         options={
             CONF_AUTO_REGISTER_RESOURCES: True,
@@ -413,6 +426,7 @@ async def test_options_flow_complete_end_to_end(hass, mock_async_reload):
     """Test a complete options flow from init to entry creation."""
     entry = MockConfigEntry(
         domain=DOMAIN,
+        minor_version=MINOR_VERSION,
         data={
             CONF_HOST: EXAMPLE_HOST,
             CONF_AUTO_REGISTER_RESOURCES: False,
@@ -441,6 +455,7 @@ async def test_options_flow_includes_enable_entities(hass, mock_async_reload):
     """Options flow exposes and persists the enable_entities flag."""
     entry = MockConfigEntry(
         domain=DOMAIN,
+        minor_version=MINOR_VERSION,
         data={
             "host": "1.2.3.4",
             "username": "u",
@@ -553,6 +568,7 @@ async def test_options_flow_plugins_without_connection(hass):
     """Without a live connection the saved plugins remain selectable."""
     entry = MockConfigEntry(
         domain=DOMAIN,
+        minor_version=MINOR_VERSION,
         options={CONF_EXCLUDED_PLUGINS: ["@scrypted/ring"]},
     )
     entry.add_to_hass(hass)

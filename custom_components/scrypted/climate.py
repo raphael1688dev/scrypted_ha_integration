@@ -8,17 +8,15 @@ from typing import Any
 from scrypted_sdk import ScryptedInterface
 
 from homeassistant.components.climate import (
-    ATTR_HVAC_MODE,
-    ATTR_TARGET_TEMP_HIGH,
-    ATTR_TARGET_TEMP_LOW,
     ClimateEntity,
     ClimateEntityDescription,
     ClimateEntityFeature,
+    ClimateServiceArgument,
     HVACAction,
     HVACMode,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
+from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -181,14 +179,17 @@ class ScryptedThermostat(ScryptedDeviceEntity, ClimateEntity):
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Send a single or ranged setpoint and optional mode to the thermostat."""
         command: dict[str, Any] = {}
-        if ATTR_TARGET_TEMP_LOW in kwargs and ATTR_TARGET_TEMP_HIGH in kwargs:
+        if (
+            ClimateServiceArgument.TARGET_TEMP_LOW in kwargs
+            and ClimateServiceArgument.TARGET_TEMP_HIGH in kwargs
+        ):
             command["setpoint"] = [
-                kwargs[ATTR_TARGET_TEMP_LOW],
-                kwargs[ATTR_TARGET_TEMP_HIGH],
+                kwargs[ClimateServiceArgument.TARGET_TEMP_LOW],
+                kwargs[ClimateServiceArgument.TARGET_TEMP_HIGH],
             ]
-        elif ATTR_TEMPERATURE in kwargs:
-            command["setpoint"] = kwargs[ATTR_TEMPERATURE]
-        if kwargs.get(ATTR_HVAC_MODE) in HVAC_TO_SCRYPTED:
-            command["mode"] = HVAC_TO_SCRYPTED[kwargs[ATTR_HVAC_MODE]]
+        elif ClimateServiceArgument.TEMPERATURE in kwargs:
+            command["setpoint"] = kwargs[ClimateServiceArgument.TEMPERATURE]
+        if kwargs.get(ClimateServiceArgument.HVAC_MODE) in HVAC_TO_SCRYPTED:
+            command["mode"] = HVAC_TO_SCRYPTED[kwargs[ClimateServiceArgument.HVAC_MODE]]
         if command:
             await self._async_device_command("setTemperature", command)
